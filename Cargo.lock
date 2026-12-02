@@ -123,6 +123,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-generation"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "strata-frame",
+]
+
+[[package]]
 name = "zstd"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
