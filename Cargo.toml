@@ -1,0 +1,8 @@
+[package]
+name = "strata-frame"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+blake3 = "1"
+zstd = { version = "0.13", default-features = false }
