@@ -16,7 +16,7 @@ fn body(mut reader: ObjectReader) -> Vec<u8> {
 #[test]
 fn empty_object_and_bucket_errors() {
     let dir = tempdir().unwrap();
-    let root = dir.path().join("store");
+    let root = dir.path().join("nested").join("store");
     let store = Store::open(&root).unwrap();
 
     assert!(matches!(

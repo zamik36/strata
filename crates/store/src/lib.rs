@@ -43,6 +43,8 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, params};
 use strata_generation::{Generation, write_generation};
 
+pub mod maintenance;
+
 const APPLICATION_ID: i32 = 0x5354_5241;
 const SCHEMA_VERSION: i32 = 1;
 const CATALOG_FILE: &str = "catalog.sqlite3";
@@ -143,9 +145,10 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens or initializes the store. The root's parent must already exist.
+    /// Opens or initializes the store, creating missing directories.
     pub fn open(root: &Path) -> Result<Store, Error> {
-        ensure_dir(root)?;
+        let root = std::path::absolute(root)?;
+        ensure_dir_tree(&root)?;
         let root = root.canonicalize()?;
         let writer_lock = OpenOptions::new()
             .read(true)
@@ -162,9 +165,6 @@ impl Store {
         let generations = root.join(GENERATIONS_DIR);
         let catalog = open_catalog(&root.join(CATALOG_FILE), &generations)?;
         sync_dir(&root)?;
-        if let Some(parent) = root.parent() {
-            sync_dir(parent)?;
-        }
 
         Ok(Self {
             catalog: Mutex::new(catalog),
@@ -382,6 +382,21 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
         }
         result => result,
     }
+}
+
+fn ensure_dir_tree(path: &Path) -> io::Result<()> {
+    match ensure_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or(error)?;
+            ensure_dir_tree(parent)?;
+            ensure_dir(path)?;
+        }
+        result => result?,
+    }
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

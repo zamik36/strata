@@ -1,0 +1,347 @@
+use std::io::{Cursor, SeekFrom};
+
+use super::*;
+use crate::Store;
+
+const CATALOG_DIGEST_OFFSET: usize = MAGIC.len();
+const GENERATION_ID_OFFSET: usize = CATALOG_DIGEST_OFFSET + 8 + blake3::OUT_LEN;
+const GENERATION_DIGEST_OFFSET: usize = GENERATION_ID_OFFSET + size_of::<GenerationId>();
+
+fn store_with_object(root: &Path) {
+    let store = Store::open(root).unwrap();
+    store.create_bucket("bucket").unwrap();
+    store
+        .put(
+            "bucket",
+            "key",
+            Cursor::new(vec![b'x'; 256 * 1024 + 19]),
+            Some("text/plain"),
+        )
+        .unwrap();
+}
+
+fn snapshot_with_object(root: &Path) -> PathBuf {
+    let source = root.join("source");
+    store_with_object(&source);
+    let snapshot = root.join("snapshot");
+    export(&source, &snapshot).unwrap();
+    snapshot
+}
+
+fn generation(root: &Path) -> PathBuf {
+    fs::read_dir(root.join(GENERATIONS_DIR))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+
+fn update_manifest_digest(snapshot: &Path, file: &Path, offset: usize) {
+    let bytes = fs::read(file).unwrap();
+    let mut manifest = OpenOptions::new()
+        .write(true)
+        .open(snapshot.join(MANIFEST))
+        .unwrap();
+    manifest.seek(SeekFrom::Start(offset as u64)).unwrap();
+    FileDigest {
+        len: bytes.len() as u64,
+        hash: *blake3::hash(&bytes).as_bytes(),
+    }
+    .write(&mut manifest)
+    .unwrap();
+}
+
+#[test]
+fn export_requires_existing_store_and_its_writer_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let dest = dir.path().join("snapshot");
+    fs::create_dir(&source).unwrap();
+    assert!(
+        matches!(export(&source, &dest), Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound)
+    );
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 0);
+
+    let store = Store::open(&source).unwrap();
+    assert!(matches!(export(&source, &dest), Err(Error::AlreadyOpen)));
+    assert!(!dest.exists());
+    drop(store);
+    export(&source, &dest).unwrap();
+    let restored = dir.path().join("restored");
+    restore(&dest, &restored).unwrap();
+    assert_eq!(
+        fs::read_dir(restored.join(GENERATIONS_DIR))
+            .unwrap()
+            .count(),
+        0
+    );
+    Store::open(&restored).unwrap();
+}
+
+#[test]
+fn export_requires_completed_wal_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let snapshot = dir.path().join("snapshot");
+    drop(Store::open(&source).unwrap());
+    let writer = Connection::open(source.join(CATALOG_FILE)).unwrap();
+    writer
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO buckets VALUES (x'61');")
+        .unwrap();
+    let mut reader = Connection::open(source.join(CATALOG_FILE)).unwrap();
+    let read = reader.transaction().unwrap();
+    assert_eq!(
+        read.query_row("SELECT count(*) FROM buckets", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    writer
+        .execute("INSERT INTO buckets VALUES (x'62')", [])
+        .unwrap();
+
+    assert!(
+        matches!(export(&source, &snapshot), Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)
+    );
+    assert!(!snapshot.exists());
+    drop(read);
+    drop(reader);
+    // Keep the idle writer connection open so closing it cannot checkpoint for us.
+    assert!(fs::metadata(source.join(WAL)).unwrap().len() > 0);
+    export(&source, &snapshot).unwrap();
+    assert_eq!(fs::metadata(source.join(WAL)).unwrap().len(), 0);
+    let restored = dir.path().join("restored");
+    restore(&snapshot, &restored).unwrap();
+    let store = Store::open(&restored).unwrap();
+    store.head_bucket("a").unwrap();
+    store.head_bucket("b").unwrap();
+
+    let mode: String = writer
+        .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    let skipped = dir.path().join("skipped");
+    assert!(
+        matches!(export(&source, &skipped), Err(Error::Io(error)) if error.to_string().contains("checkpoint did not complete"))
+    );
+    assert!(!skipped.exists());
+}
+
+#[test]
+fn restore_checks_manifest_contents_and_snapshot_inventory() {
+    for (offset, expected) in [
+        (3, "unsupported snapshot manifest format"),
+        (CATALOG_DIGEST_OFFSET, "snapshot size mismatch"),
+        (CATALOG_DIGEST_OFFSET + 8, "snapshot hash mismatch"),
+        (
+            GENERATION_ID_OFFSET,
+            "manifest generation ID differs from catalog",
+        ),
+        (GENERATION_DIGEST_OFFSET, "snapshot size mismatch"),
+        (GENERATION_DIGEST_OFFSET + 8, "snapshot hash mismatch"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = snapshot_with_object(dir.path());
+        let mut bytes = fs::read(snapshot.join(MANIFEST)).unwrap();
+        bytes[offset] ^= 1;
+        fs::write(snapshot.join(MANIFEST), bytes).unwrap();
+        let dest = dir.path().join("restore");
+        assert!(
+            restore(&snapshot, &dest)
+                .unwrap_err()
+                .to_string()
+                .contains(expected),
+            "{expected}"
+        );
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = snapshot_with_object(dir.path());
+    let dest = dir.path().join("restore");
+    let original = fs::read(snapshot.join(MANIFEST)).unwrap();
+    fs::write(snapshot.join(MANIFEST), &original[..original.len() - 1]).unwrap();
+    assert!(
+        matches!(restore(&snapshot, &dest), Err(Error::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
+    );
+    let mut trailing = original.clone();
+    trailing.push(0);
+    fs::write(snapshot.join(MANIFEST), trailing).unwrap();
+    assert!(
+        restore(&snapshot, &dest)
+            .unwrap_err()
+            .to_string()
+            .contains("trailing bytes")
+    );
+    fs::write(snapshot.join(MANIFEST), original).unwrap();
+
+    fs::write(snapshot.join(WAL), []).unwrap();
+    assert!(
+        restore(&snapshot, &dest)
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected file")
+    );
+    fs::remove_file(snapshot.join(WAL)).unwrap();
+    let extra = snapshot
+        .join(GENERATIONS_DIR)
+        .join("00000000000000000000000000000000.gen");
+    fs::write(&extra, []).unwrap();
+    assert!(
+        restore(&snapshot, &dest)
+            .unwrap_err()
+            .to_string()
+            .contains("unreferenced snapshot generation")
+    );
+    fs::remove_file(extra).unwrap();
+    fs::remove_file(generation(&snapshot)).unwrap();
+    assert!(
+        matches!(restore(&snapshot, &dest), Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound)
+    );
+    assert!(!dest.exists());
+}
+
+#[test]
+fn restore_checks_generation_index_and_later_frame_even_with_matching_hash() {
+    for (field, expected) in [
+        ("version", "unsupported generation magic or version"),
+        ("index", "generation index checksum mismatch"),
+        ("frame", "Strata frame checksum mismatch"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = snapshot_with_object(dir.path());
+        let path = generation(&snapshot);
+        let mut bytes = fs::read(&path).unwrap();
+        let index = bytes.len() - 44 - 16;
+        let second_frame = u64::from_le_bytes(bytes[index..index + 8].try_into().unwrap()) as usize;
+        let pos = match field {
+            "version" => index + 16 + 3,
+            "index" => index,
+            "frame" => second_frame + 9,
+            _ => unreachable!(),
+        };
+        bytes[pos] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        update_manifest_digest(&snapshot, &path, GENERATION_DIGEST_OFFSET);
+        let dest = dir.path().join("restore");
+        assert!(
+            restore(&snapshot, &dest)
+                .unwrap_err()
+                .to_string()
+                .contains(expected),
+            "{field}"
+        );
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn catalog_validation_applies_to_export_and_restore() {
+    for (sql, expected) in [
+        (
+            "PRAGMA user_version = 2",
+            "unsupported store catalog format",
+        ),
+        (
+            "CREATE VIEW unexpected AS SELECT * FROM objects",
+            "unsupported store catalog format",
+        ),
+        (
+            "UPDATE objects SET len = len + 1",
+            "generation length differs from catalog",
+        ),
+        (
+            "UPDATE objects SET etag = zeroblob(16)",
+            "generation ETag differs from catalog",
+        ),
+        (
+            "UPDATE objects SET content_type = CAST(x'ff' AS TEXT)",
+            "utf-8",
+        ),
+        (
+            "UPDATE objects SET key = x'ff'",
+            "invalid UTF-8 in catalog metadata",
+        ),
+        (
+            "INSERT INTO buckets VALUES (x'ff')",
+            "invalid UTF-8 in catalog metadata",
+        ),
+        (
+            "PRAGMA foreign_keys = OFF; UPDATE objects SET bucket = x'00'",
+            "object with no bucket",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = snapshot_with_object(dir.path());
+        let source = dir.path().join("source");
+        let source_catalog = source.join(CATALOG_FILE);
+        let snapshot_catalog = snapshot.join(CATALOG_FILE);
+        for path in [&source_catalog, &snapshot_catalog] {
+            Connection::open(path).unwrap().execute_batch(sql).unwrap();
+        }
+        update_manifest_digest(&snapshot, &snapshot_catalog, CATALOG_DIGEST_OFFSET);
+        let dest = dir.path().join("restore");
+        let error = export(&source, &dest)
+            .unwrap_err()
+            .to_string()
+            .to_lowercase();
+        assert!(error.contains(&expected.to_lowercase()), "{sql}: {error}");
+        let error = restore(&snapshot, &dest)
+            .unwrap_err()
+            .to_string()
+            .to_lowercase();
+        assert!(error.contains(&expected.to_lowercase()), "{sql}: {error}");
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn publication_cannot_replace_destination_created_during_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let source = checked_root(&source).unwrap();
+    let dest = dir.path().join("destination");
+    let (stage, _) = prepare_destination(&source, &dest).unwrap();
+    fs::create_dir(stage.path().join(GENERATIONS_DIR)).unwrap();
+    fs::write(stage.path().join(CATALOG_FILE), b"new catalog").unwrap();
+    fs::create_dir(&dest).unwrap();
+    assert!(publish(stage, &dest).is_err());
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+
+    let nested = source.join("nested");
+    assert!(prepare_destination(&source, &nested).is_err());
+    assert!(!nested.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_rejects_snapshot_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = snapshot_with_object(dir.path());
+    let dest = dir.path().join("restore");
+    let linked_root = dir.path().join("linked");
+    symlink(&snapshot, &linked_root).unwrap();
+    assert!(restore(&linked_root.join("."), &dest).is_err());
+
+    for path in [
+        snapshot.join(MANIFEST),
+        snapshot.join(CATALOG_FILE),
+        generation(&snapshot),
+        snapshot.join(GENERATIONS_DIR),
+    ] {
+        let moved = dir.path().join("moved");
+        fs::rename(&path, &moved).unwrap();
+        symlink(&moved, &path).unwrap();
+        assert!(
+            matches!(restore(&snapshot, &dest), Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        fs::remove_file(&path).unwrap();
+        fs::rename(moved, path).unwrap();
+    }
+    assert!(!dest.exists());
+}
