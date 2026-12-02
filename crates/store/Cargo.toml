@@ -1,0 +1,13 @@
+[package]
+name = "strata-store"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+getrandom = { version = "0.4", features = ["std"] }
+md5 = "0.8"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "fallible_uint"] }
+strata-generation = { path = "../generation" }
+
+[dev-dependencies]
+tempfile = "3"

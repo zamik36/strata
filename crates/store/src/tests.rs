@@ -1,0 +1,419 @@
+use super::*;
+use std::io::{Cursor, Seek, SeekFrom};
+use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use tempfile::tempdir;
+
+fn body(mut reader: ObjectReader) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    reader.copy_range(0..reader.meta.len, &mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn empty_object_and_bucket_errors() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("store");
+    let store = Store::open(&root).unwrap();
+
+    assert!(matches!(
+        store.head_bucket("bucket"),
+        Err(Error::NoSuchBucket)
+    ));
+    assert!(matches!(
+        store.get("bucket", "key"),
+        Err(Error::NoSuchBucket)
+    ));
+    assert!(matches!(
+        store.delete("bucket", "key"),
+        Err(Error::NoSuchBucket)
+    ));
+    assert!(matches!(
+        store.put("bucket", "key", io::empty(), None),
+        Err(Error::NoSuchBucket)
+    ));
+
+    store.create_bucket("bucket").unwrap();
+    store.head_bucket("bucket").unwrap();
+    assert!(matches!(
+        store.create_bucket("bucket"),
+        Err(Error::BucketAlreadyExists)
+    ));
+    assert!(matches!(store.get("bucket", "key"), Err(Error::NoSuchKey)));
+    store.delete("bucket", "key").unwrap();
+
+    let meta = store.put("bucket", "key", io::empty(), None).unwrap();
+    assert_eq!(meta.len, 0);
+    assert_eq!(meta.etag, "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(meta.content_type, None);
+    drop(store);
+
+    let store = Store::open(&root).unwrap();
+    let mut reader = store.get("bucket", "key").unwrap();
+    assert_eq!(reader.meta.etag, meta.etag);
+    assert!(matches!(
+        reader.copy_range(0..1, io::sink()),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert!(body(reader).is_empty());
+}
+
+#[test]
+fn random_bytes_and_path_like_names_survive_reopen() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("root");
+    let store = Store::open(&root).unwrap();
+    let bucket = "../bucket/../catalog.sqlite3";
+    let key = "../..\\C:\\CON/да/鍵/..\0";
+    let mut bytes = vec![0; 524_301];
+    let mut state = 0x7b13_9280_1cd4_27a0u64;
+    for byte in &mut bytes {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+
+    store.create_bucket(bucket).unwrap();
+    let written = store
+        .put(
+            bucket,
+            key,
+            Cursor::new(&bytes),
+            Some("application/octet-stream"),
+        )
+        .unwrap();
+    drop(store);
+
+    let store = Store::open(&root).unwrap();
+    let mut reader = store.get(bucket, key).unwrap();
+    assert_eq!(reader.meta.len, bytes.len() as u64);
+    assert_eq!(reader.meta.etag, format!("{:x}", md5::compute(&bytes)));
+    assert_eq!(reader.meta.etag, written.etag);
+    assert_eq!(
+        reader.meta.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    let mut partial = Vec::new();
+    reader.copy_range(262_130..262_180, &mut partial).unwrap();
+    assert_eq!(partial, bytes[262_130..262_180]);
+    assert_eq!(body(reader), bytes);
+    assert!(matches!(
+        store.get(bucket, key.trim_end_matches('\0')),
+        Err(Error::NoSuchKey)
+    ));
+
+    let mut files = fs::read_dir(root.join(GENERATIONS_DIR)).unwrap();
+    let name = files
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    let id = name.strip_suffix(".gen").unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(
+        id.bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert!(files.next().is_none());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn readers_keep_their_generation_after_overwrite_and_delete() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    let first = store
+        .put("b", "k", &b"old"[..], Some("text/plain"))
+        .unwrap();
+    let old = store.get("b", "k").unwrap();
+    let second = store.put("b", "k", &b"new"[..], None).unwrap();
+    let new = store.get("b", "k").unwrap();
+    assert_eq!(first.etag, "149603e6c03516362a8da23f624db945");
+    assert_eq!(old.meta.etag, first.etag);
+    assert_eq!(old.meta.content_type.as_deref(), Some("text/plain"));
+    assert_eq!(new.meta.etag, second.etag);
+    assert_eq!(new.meta.content_type, None);
+
+    store.delete("b", "k").unwrap();
+    assert!(matches!(store.get("b", "k"), Err(Error::NoSuchKey)));
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert!(matches!(store.get("b", "k"), Err(Error::NoSuchKey)));
+    assert_eq!(body(old), b"old");
+    assert_eq!(body(new), b"new");
+    assert_eq!(
+        fs::read_dir(dir.path().join(GENERATIONS_DIR))
+            .unwrap()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn streaming_put_leaves_catalog_available() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Store>();
+
+    struct PausedInput {
+        started: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+        input: Cursor<&'static [u8]>,
+    }
+
+    impl Read for PausedInput {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.input.position() == 0 {
+                self.started.send(()).map_err(io::Error::other)?;
+                self.resume
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(io::Error::other)?;
+            }
+            self.input.read(buf)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "k", &b"old"[..], None).unwrap();
+    let (started, wait_for_start) = mpsc::channel();
+    let (resume, wait_for_resume) = mpsc::channel();
+    thread::scope(|scope| {
+        let store = &store;
+        let writer = scope.spawn(move || {
+            store.put(
+                "b",
+                "k",
+                PausedInput {
+                    started,
+                    resume: wait_for_resume,
+                    input: Cursor::new(&b"new"[..]),
+                },
+                None,
+            )
+        });
+        wait_for_start
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(body(store.get("b", "k").unwrap()), b"old");
+        store.create_bucket("other").unwrap();
+        resume.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+    });
+    assert_eq!(body(store.get("b", "k").unwrap()), b"new");
+}
+
+#[test]
+fn input_and_catalog_write_failures_preserve_published_object() {
+    struct Fails;
+
+    impl Read for Fails {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("injected input failure"))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "k", &b"old"[..], None).unwrap();
+    let input = io::repeat(7).take(256 * 1024).chain(Fails);
+    assert!(matches!(
+        store.put("b", "k", input, None),
+        Err(Error::Io(_))
+    ));
+    store
+        .catalog()
+        .unwrap()
+        .pragma_update(None, "query_only", true)
+        .unwrap();
+    assert!(matches!(
+        store.put("b", "k", &b"new"[..], None),
+        Err(Error::Sqlite(_))
+    ));
+    assert!(matches!(store.delete("b", "k"), Err(Error::Sqlite(_))));
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(body(store.get("b", "k").unwrap()), b"old");
+    assert_eq!(
+        fs::read_dir(dir.path().join(GENERATIONS_DIR))
+            .unwrap()
+            .count(),
+        3
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn directory_sync_failure_prevents_publication() {
+    struct MoveDirectory<'a> {
+        from: &'a Path,
+        to: &'a Path,
+    }
+
+    impl Read for MoveDirectory<'_> {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            fs::rename(self.from, self.to)?;
+            Ok(0)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "k", &b"old"[..], None).unwrap();
+    let from = dir.path().join(GENERATIONS_DIR);
+    let to = dir.path().join("moved");
+    let input = MoveDirectory {
+        from: &from,
+        to: &to,
+    };
+    let result = store.put("b", "k", input, None);
+    fs::rename(to, from).unwrap();
+    assert!(matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound));
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(body(store.get("b", "k").unwrap()), b"old");
+}
+
+#[test]
+fn catalog_identifiers_and_schema_are_checked_before_use() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(CATALOG_FILE);
+    let foreign = Connection::open(&path).unwrap();
+    foreign
+        .execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)", [])
+        .unwrap();
+    drop(foreign);
+    assert!(matches!(
+        Store::open(dir.path()),
+        Err(Error::IncompatibleCatalog)
+    ));
+    fs::remove_file(&path).unwrap();
+
+    let store = Store::open(dir.path()).unwrap();
+    assert!(matches!(Store::open(dir.path()), Err(Error::AlreadyOpen)));
+    store.create_bucket("b").unwrap();
+    store
+        .catalog()
+        .unwrap()
+        .pragma_update(None, "user_version", 2)
+        .unwrap();
+    drop(store);
+    assert!(matches!(
+        Store::open(dir.path()),
+        Err(Error::IncompatibleCatalog)
+    ));
+
+    let catalog = Connection::open(path).unwrap();
+    catalog
+        .pragma_update(None, "user_version", SCHEMA_VERSION)
+        .unwrap();
+    catalog.pragma_update(None, "application_id", 1).unwrap();
+    drop(catalog);
+    assert!(matches!(
+        Store::open(dir.path()),
+        Err(Error::IncompatibleCatalog)
+    ));
+    let catalog = Connection::open(dir.path().join(CATALOG_FILE)).unwrap();
+    catalog
+        .pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    drop(catalog);
+    Store::open(dir.path()).unwrap().head_bucket("b").unwrap();
+}
+
+#[test]
+fn unknown_generation_version_is_rejected() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "k", io::empty(), None).unwrap();
+    let path = fs::read_dir(dir.path().join(GENERATIONS_DIR))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(3)).unwrap();
+    file.write_all(&[2]).unwrap();
+    drop(file);
+    assert!(matches!(
+        store.get("b", "k"),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+    ));
+}
+
+#[test]
+fn process_lock_and_wal_recovery_after_unclean_exit() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "delete", &b"old"[..], None).unwrap();
+
+    let run_child = |mode: &str| {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::writer_child", "--ignored", "--nocapture"])
+            .env("STRATA_STORE_TEST_ROOT", dir.path())
+            .env("STRATA_STORE_TEST_MODE", mode)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{mode}: {output:?}");
+    };
+    run_child("locked");
+    drop(store);
+    run_child("partial");
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(body(store.get("b", "delete").unwrap()), b"old");
+    drop(store);
+    run_child("commit");
+    assert!(dir.path().join("catalog.sqlite3-wal").is_file());
+
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(body(store.get("b", "put").unwrap()), b"committed");
+    assert!(matches!(store.get("b", "delete"), Err(Error::NoSuchKey)));
+}
+
+#[test]
+#[ignore = "subprocess fixture for process_lock_and_wal_recovery_after_unclean_exit"]
+fn writer_child() {
+    let Some(root) = std::env::var_os("STRATA_STORE_TEST_ROOT") else {
+        return;
+    };
+    let root = Path::new(&root);
+    match std::env::var("STRATA_STORE_TEST_MODE").unwrap().as_str() {
+        "locked" => assert!(matches!(Store::open(root), Err(Error::AlreadyOpen))),
+        "partial" => {
+            struct ExitOnRead;
+
+            impl Read for ExitOnRead {
+                fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                    std::process::exit(0);
+                }
+            }
+
+            let store = Store::open(root).unwrap();
+            let input = io::repeat(7).take(256 * 1024).chain(ExitOnRead);
+            store.put("b", "delete", input, None).unwrap();
+            panic!("PUT returned before reading the end of the input");
+        }
+        "commit" => {
+            let store = Store::open(root).unwrap();
+            store.put("b", "put", &b"committed"[..], None).unwrap();
+            store.delete("b", "delete").unwrap();
+            // Bypass SQLite's connection destructor and checkpoint.
+            std::process::exit(0);
+        }
+        mode => panic!("unexpected child mode {mode}"),
+    }
+}
