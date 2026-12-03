@@ -19,10 +19,10 @@
 //! PUT creates a fresh file exclusively, streams the generation, synchronizes
 //! the file and its directory, and commits the catalog reference in SQLite
 //! WAL mode with synchronous=FULL. The reference is what makes the file visible
-//! to GET. DELETE commits the removal of the reference. Replaced, deleted and
-//! unpublished files stay on disk for offline collection. A failed PUT before
-//! the catalog statement leaves the old reference intact. A failure during
-//! commit or loss of the response can leave the request outcome unknown.
+//! to GET. DELETE commits the removal of the reference. Offline collection
+//! reclaims replaced and deleted generations and files left by failed PUTs.
+//! A failed PUT before commit leaves the old reference intact. A failure
+//! during commit or loss of the response can leave the request outcome unknown.
 //! Subsequent GET calls observe the current catalog reference.
 //!
 //! Linux uses directory fsync and requires a local filesystem and storage that
@@ -38,14 +38,19 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use strata_generation::{Generation, write_sealed_generation};
+use tempfile::{NamedTempFile, TempPath};
 
+mod conditional;
 pub mod listing;
 pub mod maintenance;
 mod space;
+
+pub use conditional::{CreateUpload, PutCondition};
+use conditional::{DeleteWatch, DeleteWatches, PublicationCondition};
 
 const APPLICATION_ID: i32 = 0x5354_5241;
 const SCHEMA_VERSION: i32 = 1;
@@ -54,6 +59,27 @@ const LOCK_FILE: &str = "writer.lock";
 const GENERATIONS_DIR: &str = "generations";
 
 type GenerationId = [u8; 16];
+
+#[derive(Debug)]
+struct WriterLock(File);
+
+impl WriterLock {
+    fn acquire(file: File) -> Result<Self, Error> {
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(TryLockError::WouldBlock) => Err(Error::AlreadyOpen),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // On Linux a concurrent fork can retain this open-file description
+        // until exec. Release the lock even while such a duplicate exists.
+        let _ = self.0.unlock();
+    }
+}
 
 // Only the unit-test binary can interrupt a mutation at these boundaries.
 macro_rules! storage_boundary {
@@ -70,6 +96,8 @@ pub enum Error {
     NoSuchBucket,
     NoSuchKey,
     BucketAlreadyExists,
+    PreconditionFailed,
+    ConditionalRequestConflict,
     AlreadyOpen,
     IncompatibleCatalog,
     Io(io::Error),
@@ -82,6 +110,10 @@ impl fmt::Display for Error {
             Self::NoSuchBucket => f.write_str("bucket does not exist"),
             Self::NoSuchKey => f.write_str("object key does not exist"),
             Self::BucketAlreadyExists => f.write_str("bucket already exists"),
+            Self::PreconditionFailed => f.write_str("object does not satisfy the PUT condition"),
+            Self::ConditionalRequestConflict => {
+                f.write_str("object deleted during conditional PUT")
+            }
             Self::AlreadyOpen => f.write_str("store writer lock is held"),
             Self::IncompatibleCatalog => f.write_str("unsupported store catalog format"),
             Self::Io(error) => write!(f, "store I/O: {error}"),
@@ -151,9 +183,10 @@ pub struct Store {
     catalog: Mutex<Connection>,
     generations: PathBuf,
     space: space::SpaceBudget,
+    delete_watches: Arc<DeleteWatches>,
     legacy_verify: Mutex<()>,
     // Drop the SQLite connection before releasing the process lock.
-    _writer_lock: File,
+    _writer_lock: WriterLock,
 }
 
 impl Store {
@@ -168,11 +201,7 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(root.join(LOCK_FILE))?;
-        match writer_lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(Error::AlreadyOpen),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
+        let writer_lock = WriterLock::acquire(writer_lock)?;
 
         let generations = root.join(GENERATIONS_DIR);
         let catalog = open_catalog(&root.join(CATALOG_FILE), &generations)?;
@@ -183,6 +212,7 @@ impl Store {
             catalog: Mutex::new(catalog),
             generations,
             space: space::SpaceBudget::new(),
+            delete_watches: Arc::default(),
             legacy_verify: Mutex::new(()),
             _writer_lock: writer_lock,
         })
@@ -215,7 +245,58 @@ impl Store {
         content_type: Option<&str>,
     ) -> Result<ObjectMeta, Error> {
         self.head_bucket(bucket)?;
+        self.put_inner(bucket, key, input, content_type, None)
+    }
 
+    /// Streams a new generation and publishes it only if `condition` holds
+    /// in the publication transaction. A missing bucket returns [Error::NoSuchBucket].
+    /// A rejected condition leaves the catalog unchanged and discards the
+    /// staged upload. A commit error can leave the outcome unknown.
+    pub fn put_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        input: impl Read,
+        content_type: Option<&str>,
+        condition: PutCondition<'_>,
+    ) -> Result<ObjectMeta, Error> {
+        let watch;
+        let condition = match condition {
+            PutCondition::IfAbsent => {
+                watch = self.watch_create(bucket, key)?;
+                PublicationCondition::IfAbsent(&watch)
+            }
+            PutCondition::IfMatch(etag) => {
+                self.head_bucket(bucket)?;
+                PublicationCondition::IfMatch(etag)
+            }
+        };
+        self.put_inner(bucket, key, input, content_type, Some(condition))
+    }
+
+    /// Starts observing committed deletes before receiving a create-only upload.
+    /// The returned handle holds no catalog lock while waiting for input.
+    pub fn begin_create(self: &Arc<Self>, bucket: &str, key: &str) -> Result<CreateUpload, Error> {
+        Ok(CreateUpload {
+            watch: self.watch_create(bucket, key)?,
+            store: Arc::clone(self),
+        })
+    }
+
+    fn watch_create(&self, bucket: &str, key: &str) -> Result<DeleteWatch, Error> {
+        let catalog = self.catalog()?;
+        require_bucket(&catalog, bucket.as_bytes())?;
+        Ok(self.delete_watches.watch(bucket, key))
+    }
+
+    fn put_inner(
+        &self,
+        bucket: &str,
+        key: &str,
+        input: impl Read,
+        content_type: Option<&str>,
+        condition: Option<PublicationCondition<'_>>,
+    ) -> Result<ObjectMeta, Error> {
         let mut file = self.space.with_metadata(&self.generations, || {
             tempfile::Builder::new()
                 .prefix(".put-")
@@ -233,28 +314,44 @@ impl Store {
         let etag = input.context.finalize();
         storage_boundary!("put.file_sync");
         file.as_file().sync_all()?;
-        drop(self.space.with_metadata(&self.generations, || {
-            file.persist_noclobber(self.generation_path(id))
-                .map_err(|error| error.error)
-        })?);
-        storage_boundary!("put.dir_sync");
-        sync_dir(&self.generations)?;
 
-        storage_boundary!("put.before_commit");
-        self.catalog()?.execute(
-            "INSERT INTO objects (bucket, key, generation, len, etag, content_type)
+        let publish = |catalog: &Connection| -> Result<(), Error> {
+            catalog.execute(
+                "INSERT INTO objects (bucket, key, generation, len, etag, content_type)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(bucket, key) DO UPDATE SET generation = excluded.generation,
                  len = excluded.len, etag = excluded.etag, content_type = excluded.content_type",
-            params![
-                bucket.as_bytes(),
-                key.as_bytes(),
-                id,
-                len,
-                etag.0,
-                content_type
-            ],
-        )?;
+                params![
+                    bucket.as_bytes(),
+                    key.as_bytes(),
+                    id,
+                    len,
+                    etag.0,
+                    content_type
+                ],
+            )?;
+            Ok(())
+        };
+
+        // Finish filesystem staging before acquiring the catalog for publication.
+        let generation = self.persist_generation(file, id)?;
+        if let Some(condition) = condition {
+            let mut unpublished = TempPath::try_from_path(generation)?;
+            self.sync_generation_dir()?;
+            let mut catalog = self.catalog()?;
+            let tx = catalog.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            condition.check(&tx, bucket, key)?;
+            publish(&tx)?;
+            storage_boundary!("put.before_commit");
+            // A commit error can be ambiguous. GC reconciles retained files with the catalog.
+            unpublished.disable_cleanup(true);
+            tx.commit()?;
+        } else {
+            self.sync_generation_dir()?;
+            let catalog = self.catalog()?;
+            storage_boundary!("put.before_commit");
+            publish(&catalog)?;
+        }
 
         storage_boundary!("put.after_commit");
         Ok(ObjectMeta {
@@ -342,10 +439,13 @@ impl Store {
         let catalog = self.catalog()?;
         require_bucket(&catalog, bucket.as_bytes())?;
         storage_boundary!("delete.before_commit");
-        catalog.execute(
+        let changed = catalog.execute(
             "DELETE FROM objects WHERE bucket = ?1 AND key = ?2",
             params![bucket.as_bytes(), key.as_bytes()],
         )?;
+        if changed != 0 {
+            self.delete_watches.mark_deleted(bucket, key);
+        }
         storage_boundary!("delete.after_commit");
         Ok(())
     }
@@ -359,6 +459,19 @@ impl Store {
     fn generation_path(&self, id: GenerationId) -> PathBuf {
         self.generations
             .join(format!("{:032x}.gen", u128::from_be_bytes(id)))
+    }
+
+    fn persist_generation(&self, file: NamedTempFile, id: GenerationId) -> Result<PathBuf, Error> {
+        let path = self.generation_path(id);
+        drop(self.space.with_metadata(&self.generations, || {
+            file.persist_noclobber(&path).map_err(|error| error.error)
+        })?);
+        Ok(path)
+    }
+
+    fn sync_generation_dir(&self) -> Result<(), Error> {
+        storage_boundary!("put.dir_sync");
+        Ok(sync_dir(&self.generations)?)
     }
 }
 

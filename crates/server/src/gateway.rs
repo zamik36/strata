@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use base64_simd::URL_SAFE_NO_PAD;
 use futures_util::{StreamExt, stream};
 use hyper::body::Bytes;
-use hyper::header::{CONTENT_LENGTH, CONTENT_RANGE};
+use hyper::header::{CONTENT_LENGTH, CONTENT_RANGE, IF_MATCH, IF_NONE_MATCH};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use s3s::access::{S3Access, S3AccessContext};
 use s3s::auth::{Credentials, SimpleAuth};
@@ -18,10 +18,10 @@ use s3s::config::{S3Config, StaticConfigProvider};
 use s3s::crypto::{Checksum, Md5};
 use s3s::dto::{
     Bucket, CommonPrefix, CreateBucketInput, CreateBucketOutput, DeleteObjectInput,
-    DeleteObjectOutput, ETag, EncodingType, GetObjectInput, GetObjectOutput, HeadBucketInput,
-    HeadBucketOutput, HeadObjectInput, HeadObjectOutput, ListBucketsInput, ListBucketsOutput,
-    ListObjectsV2Input, ListObjectsV2Output, Object, ObjectStorageClass, Owner, PutObjectInput,
-    PutObjectOutput, Range, StreamingBlob,
+    DeleteObjectOutput, ETag, ETagCondition, EncodingType, GetObjectInput, GetObjectOutput,
+    HeadBucketInput, HeadBucketOutput, HeadObjectInput, HeadObjectOutput, ListBucketsInput,
+    ListBucketsOutput, ListObjectsV2Input, ListObjectsV2Output, Object, ObjectStorageClass, Owner,
+    PutObjectInput, PutObjectOutput, Range, StreamingBlob,
 };
 use s3s::header::X_AMZ_CONTENT_SHA256;
 use s3s::path::check_bucket_name;
@@ -32,15 +32,22 @@ use s3s::{
     s3_error,
 };
 use strata_store::listing::{
-    ListEntry, ListObjects, MAX_BUCKETS_PER_LIST, MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
+    ListEntry, ListObjects, MAX_BUCKET_BYTES, MAX_BUCKETS_PER_LIST, MAX_BUCKETS_PER_PAGE,
+    MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
 };
-use strata_store::{Error as StoreError, ObjectReader, Store};
+use strata_store::{CreateUpload, Error as StoreError, ObjectReader, PutCondition, Store};
 
 use crate::ConnectionSlot;
 
 pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: u64 = 256 * 1024;
 const REGION: &str = "us-east-1";
+
+enum UploadMode {
+    Replace,
+    Create(CreateUpload),
+    Match(String),
+}
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 pub(crate) fn service(store: Store, auth: SimpleAuth) -> S3Service {
@@ -69,7 +76,7 @@ impl S3Access for LocalProfile {
 
         let operation = cx.s3_op().name();
         let operation_headers: &[&str] = match operation {
-            "PutObject" => &["content-type", "content-md5"],
+            "PutObject" => &["content-type", "content-md5", "if-match", "if-none-match"],
             "GetObject" | "HeadObject" => &["range"],
             "CreateBucket" | "HeadBucket" | "DeleteObject" | "ListBuckets" | "ListObjectsV2" => &[],
             _ => return Err(S3ErrorCode::NotImplemented.into()),
@@ -77,6 +84,8 @@ impl S3Access for LocalProfile {
         let query = cx.uri().query().unwrap_or_default();
         if operation == "ListObjectsV2" {
             check_list_objects_query(query)?;
+        } else if operation == "ListBuckets" {
+            check_list_buckets_query(query)?;
         } else if !query.is_empty() && query.strip_prefix("x-id=") != Some(operation) {
             return Err(s3_error!(NotImplemented, "Unsupported query parameters"));
         }
@@ -113,7 +122,22 @@ impl S3Access for LocalProfile {
             }
         }
 
-        if operation != "PutObject" {
+        if operation == "PutObject" {
+            let if_match = headers.get(IF_MATCH).map(|value| value.as_bytes());
+            let if_none_match = headers.get(IF_NONE_MATCH).map(|value| value.as_bytes());
+            // s3s also accepts unquoted tags and may parse a list as one strong tag.
+            match (if_match, if_none_match) {
+                (None, None | Some(b"*")) => {}
+                (Some([b'"', tag @ .., b'"']), None)
+                    if tag.iter().all(|byte| matches!(byte, b'!' | b'#'..=b'~')) => {}
+                _ => {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "PUT requires one quoted strong If-Match ETag or If-None-Match: *"
+                    ));
+                }
+            }
+        } else {
             if headers.get(CONTENT_LENGTH).is_some_and(|value| {
                 value
                     .to_str()
@@ -140,6 +164,33 @@ impl S3Access for LocalProfile {
         }
         Ok(())
     }
+}
+
+fn check_list_buckets_query(query: &str) -> S3Result<()> {
+    percent_decode_str(query)
+        .decode_utf8()
+        .map_err(|_| s3_error!(InvalidArgument, "Invalid UTF-8 in list query"))?;
+    let mut seen_x_id = false;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = percent_decode_str(name)
+            .decode_utf8()
+            .map_err(|_| s3_error!(InvalidArgument, "Invalid UTF-8 in list query"))?;
+        match name.as_ref() {
+            // s3s rejects repeated DTO parameters when parsing the request.
+            "bucket-region" | "continuation-token" | "max-buckets" | "prefix" => {}
+            "x-id" if percent_decode_str(value).eq(b"ListBuckets".iter().copied()) => {
+                if std::mem::replace(&mut seen_x_id, true) {
+                    return Err(s3_error!(
+                        InvalidArgument,
+                        "Duplicate query parameter: x-id"
+                    ));
+                }
+            }
+            _ => return Err(s3_error!(NotImplemented, "Unsupported query parameters")),
+        }
+    }
+    Ok(())
 }
 
 fn check_list_objects_query(query: &str) -> S3Result<()> {
@@ -223,38 +274,7 @@ impl S3 for Gateway {
         let (store, slot) = self.storage(&request)?;
         let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
         blocking(slot, move || {
-            let names = store.list_buckets().map_err(store_error)?.ok_or_else(|| {
-                s3_error!(
-                    TooManyBuckets,
-                    "ListBuckets supports up to {MAX_BUCKETS_PER_LIST} buckets"
-                )
-            })?;
-            let buckets = names
-                .into_iter()
-                .map(|name| {
-                    if !check_bucket_name(&name) {
-                        return Err(s3_error!(InternalError, "Invalid bucket name in catalog"));
-                    }
-                    Ok(Bucket {
-                        name: Some(name),
-                        bucket_region: Some(REGION.to_owned()),
-                        // The current catalog does not record bucket creation time.
-                        ..Default::default()
-                    })
-                })
-                .collect::<S3Result<_>>()?;
-            Ok(S3Response::new(ListBucketsOutput {
-                buckets: Some(buckets),
-                owner: Some(Owner {
-                    id: Some(
-                        blake3::hash(credentials.access_key.as_bytes())
-                            .to_hex()
-                            .to_string(),
-                    ),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }))
+            list_buckets_output(&store, request.input, &credentials).map(S3Response::new)
         })
         .await
     }
@@ -281,6 +301,21 @@ impl S3 for Gateway {
             .content_length
             .ok_or(S3ErrorCode::MissingContentLength)?;
         let size = usize::try_from(size).map_err(|_| S3ErrorCode::InvalidRequest)?;
+        let mode = match (input.if_match, input.if_none_match) {
+            (None, None) => UploadMode::Replace,
+            (None, Some(ETagCondition::Any)) => {
+                let store = Arc::clone(&store);
+                let bucket = input.bucket.clone();
+                let key = input.key.clone();
+                let upload = blocking(slot.clone(), move || {
+                    store.begin_create(&bucket, &key).map_err(store_error)
+                })
+                .await?;
+                UploadMode::Create(upload)
+            }
+            (Some(ETagCondition::ETag(ETag::Strong(etag))), None) => UploadMode::Match(etag),
+            _ => return Err(S3ErrorCode::InvalidRequest.into()),
+        };
         let stream = input.body.ok_or(S3ErrorCode::IncompleteBody)?;
         let body = read_upload(stream, size).await?;
 
@@ -298,14 +333,25 @@ impl S3 for Gateway {
                     ));
                 }
             }
-            let meta = store
-                .put(
+            let result = match mode {
+                UploadMode::Replace => store.put(
                     &input.bucket,
                     &input.key,
                     body.as_slice(),
                     input.content_type.as_deref(),
-                )
-                .map_err(store_error)?;
+                ),
+                UploadMode::Create(upload) => {
+                    upload.finish(body.as_slice(), input.content_type.as_deref())
+                }
+                UploadMode::Match(etag) => store.put_conditional(
+                    &input.bucket,
+                    &input.key,
+                    body.as_slice(),
+                    input.content_type.as_deref(),
+                    PutCondition::IfMatch(&etag),
+                ),
+            };
+            let meta = result.map_err(store_error)?;
             Ok(S3Response::new(PutObjectOutput {
                 e_tag: Some(ETag::Strong(meta.etag)),
                 ..Default::default()
@@ -380,6 +426,89 @@ impl S3 for Gateway {
     }
 }
 
+fn list_buckets_output(
+    store: &Store,
+    input: ListBucketsInput,
+    credentials: &Credentials,
+) -> S3Result<ListBucketsOutput> {
+    let limit = input.max_buckets.unwrap_or(MAX_BUCKETS_PER_LIST as i32);
+    let limit = usize::try_from(limit)
+        .ok()
+        .filter(|&limit| (1..=MAX_BUCKETS_PER_PAGE).contains(&limit))
+        .ok_or_else(|| {
+            s3_error!(
+                InvalidArgument,
+                "max-buckets must be between 1 and {MAX_BUCKETS_PER_PAGE}"
+            )
+        })?;
+    if input
+        .bucket_region
+        .as_deref()
+        .is_some_and(|region| region != REGION)
+    {
+        return Err(s3_error!(InvalidArgument, "bucket-region must be {REGION}"));
+    }
+    let prefix = input.prefix.as_deref().unwrap_or_default();
+    let response_prefix = input
+        .prefix
+        .as_deref()
+        .map(|prefix| {
+            list_text(prefix, false).map_err(|_| {
+                s3_error!(
+                    InvalidArgument,
+                    "Bucket prefix must be representable in XML"
+                )
+            })
+        })
+        .transpose()?;
+    let scope = list_buckets_token_scope(credentials, prefix, input.bucket_region.as_deref());
+    let after = input
+        .continuation_token
+        .as_deref()
+        .map(|token| {
+            decode_list_token(token, &scope, MAX_BUCKET_BYTES)
+                .filter(|name| check_bucket_name(name) && name.starts_with(prefix))
+                .ok_or_else(|| {
+                    s3_error!(
+                        InvalidArgument,
+                        "Invalid continuation token for this listing"
+                    )
+                })
+        })
+        .transpose()?;
+    let page = store
+        .list_buckets_page(prefix, after.as_deref(), limit)
+        .map_err(store_error)?;
+    let buckets = page
+        .names
+        .into_iter()
+        .map(|name| {
+            if !check_bucket_name(&name) {
+                return Err(s3_error!(InternalError, "Invalid bucket name in catalog"));
+            }
+            Ok(Bucket {
+                name: Some(name),
+                bucket_region: Some(REGION.to_owned()),
+                // The current catalog does not record bucket creation time.
+                ..Default::default()
+            })
+        })
+        .collect::<S3Result<_>>()?;
+    Ok(ListBucketsOutput {
+        buckets: Some(buckets),
+        continuation_token: page.next_after.map(|name| encode_list_token(&name, &scope)),
+        owner: Some(Owner {
+            id: Some(
+                blake3::hash(credentials.access_key.as_bytes())
+                    .to_hex()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        prefix: response_prefix,
+    })
+}
+
 fn list_objects_output(
     store: &Store,
     input: ListObjectsV2Input,
@@ -429,7 +558,7 @@ fn list_objects_output(
         .continuation_token
         .as_deref()
         .map(|token| {
-            decode_list_token(token, &token_scope).ok_or_else(|| {
+            decode_list_token(token, &token_scope, MAX_KEY_BYTES).ok_or_else(|| {
                 s3_error!(
                     InvalidArgument,
                     "Invalid continuation token for this listing"
@@ -514,7 +643,28 @@ fn list_text(value: &str, url_encoded: bool) -> S3Result<String> {
 }
 
 const LIST_TOKEN_VERSION: u8 = 1;
-const MAX_LIST_TOKEN_LEN: usize = ((1 + MAX_KEY_BYTES + blake3::OUT_LEN) * 4).div_ceil(3);
+
+fn list_buckets_token_scope(
+    credentials: &Credentials,
+    prefix: &str,
+    region: Option<&str>,
+) -> blake3::Hasher {
+    let key = blake3::derive_key(
+        "Strata S3 ListBuckets continuation token v1",
+        credentials.secret_key.expose().as_bytes(),
+    );
+    let mut scope = blake3::Hasher::new_keyed(&key);
+    // Page size can change without changing which buckets are selected.
+    for field in [
+        credentials.access_key.as_bytes(),
+        prefix.as_bytes(),
+        region.unwrap_or_default().as_bytes(),
+    ] {
+        scope.update(&(field.len() as u64).to_le_bytes());
+        scope.update(field);
+    }
+    scope
+}
 
 fn list_token_scope(
     credentials: &Credentials,
@@ -559,14 +709,15 @@ fn encode_list_token(name: &str, scope: &blake3::Hasher) -> String {
     URL_SAFE_NO_PAD.encode_to_string(payload)
 }
 
-fn decode_list_token(token: &str, scope: &blake3::Hasher) -> Option<String> {
-    if token.len() > MAX_LIST_TOKEN_LEN {
+fn decode_list_token(token: &str, scope: &blake3::Hasher, max_name_bytes: usize) -> Option<String> {
+    let max_token_len = ((1 + max_name_bytes + blake3::OUT_LEN) * 4).div_ceil(3);
+    if token.len() > max_token_len {
         return None;
     }
     let bytes = URL_SAFE_NO_PAD.decode_to_vec(token).ok()?;
     let (payload, tag) = bytes.split_at_checked(bytes.len().checked_sub(blake3::OUT_LEN)?)?;
     let (&version, name) = payload.split_first()?;
-    if version != LIST_TOKEN_VERSION || name.len() > MAX_KEY_BYTES {
+    if version != LIST_TOKEN_VERSION || name.len() > max_name_bytes {
         return None;
     }
     let mut mac = scope.clone();
@@ -604,6 +755,8 @@ fn store_error(error: StoreError) -> S3Error {
         StoreError::NoSuchBucket => S3ErrorCode::NoSuchBucket,
         StoreError::NoSuchKey => S3ErrorCode::NoSuchKey,
         StoreError::BucketAlreadyExists => S3ErrorCode::BucketAlreadyOwnedByYou,
+        StoreError::PreconditionFailed => S3ErrorCode::PreconditionFailed,
+        StoreError::ConditionalRequestConflict => S3ErrorCode::ConditionalRequestConflict,
         _ => S3ErrorCode::InternalError,
     };
     S3Error::with_source(code, Box::new(error))

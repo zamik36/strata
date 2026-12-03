@@ -26,7 +26,7 @@
 //! After the rename we sync the parent, so an error at that point can leave a
 //! complete destination. Directory sync follows the store's platform policy.
 
-use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -104,15 +104,11 @@ pub fn export(source: &Path, new_dest: &Path) -> Result<(), Error> {
     publish(stage, &dest, Some(&budget))
 }
 
-fn lock_existing_store(root: &Path) -> Result<File, Error> {
+fn lock_existing_store(root: &Path) -> Result<crate::WriterLock, Error> {
     let path = root.join(LOCK_FILE);
     require_file(&path)?;
     let lock = OpenOptions::new().read(true).write(true).open(path)?;
-    match lock.try_lock() {
-        Ok(()) => Ok(lock),
-        Err(TryLockError::WouldBlock) => Err(Error::AlreadyOpen),
-        Err(TryLockError::Error(error)) => Err(error.into()),
-    }
+    crate::WriterLock::acquire(lock)
 }
 
 /// Verifies a snapshot and publishes a new, directly openable store directory.

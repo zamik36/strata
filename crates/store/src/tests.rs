@@ -332,6 +332,20 @@ fn catalog_identifiers_and_schema_are_checked_before_use() {
     Store::open(dir.path()).unwrap().head_bucket("b").unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_store_releases_lock_with_a_duplicate_file_description() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let duplicate = store._writer_lock.0.try_clone().unwrap();
+    assert!(matches!(Store::open(dir.path()), Err(Error::AlreadyOpen)));
+    drop(store);
+    let reopened = Store::open(dir.path()).unwrap();
+    drop(duplicate);
+    assert!(matches!(Store::open(dir.path()), Err(Error::AlreadyOpen)));
+    drop(reopened);
+}
+
 #[test]
 fn unknown_generation_version_is_rejected() {
     let dir = tempdir().unwrap();
@@ -345,8 +359,9 @@ fn unknown_generation_version_is_rejected() {
         .unwrap()
         .path();
     let mut file = OpenOptions::new().write(true).open(path).unwrap();
-    file.seek(SeekFrom::Start(3)).unwrap();
-    file.write_all(&[2]).unwrap();
+    // Both footer versions end with the version byte, length and digest.
+    file.seek(SeekFrom::End(-41)).unwrap();
+    file.write_all(&[0xff]).unwrap();
     drop(file);
     assert!(matches!(
         store.get("b", "k"),
@@ -503,7 +518,7 @@ fn sqlite_full_does_not_publish_a_partial_catalog_entry() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires STRATA_TEST_TMPFS pointing to a dedicated 8 MiB Linux tmpfs"]
-fn tiny_volume_failed_overwrite_leaves_room_for_delete() {
+fn tmpfs_failed_overwrite_leaves_room_for_delete() {
     let mount = PathBuf::from(std::env::var_os("STRATA_TEST_TMPFS").unwrap());
     assert_eq!(rustix::fs::statfs(&mount).unwrap().f_type, 0x0102_1994);
     let stats = rustix::fs::statvfs(&mount).unwrap();

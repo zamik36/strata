@@ -1,4 +1,4 @@
-//! Indexed, bounded listing of the current catalog. Each object page observes
+//! Indexed, bounded listing of the current catalog. Each page observes
 //! one catalog state. A subsequent page observes the catalog at its own read.
 
 use std::io;
@@ -10,10 +10,19 @@ use crate::{Error, GenerationId, Store, require_bucket};
 
 pub const MAX_OBJECTS_PER_PAGE: usize = 1_000;
 pub const MAX_BUCKETS_PER_LIST: usize = 1_000;
+pub const MAX_BUCKETS_PER_PAGE: usize = 10_000;
 pub const MAX_KEY_BYTES: usize = 1_024;
-const MAX_BUCKET_BYTES: usize = 63;
+pub const MAX_BUCKET_BYTES: usize = 63;
+const SEEK_BUCKETS: &str = "SELECT name FROM buckets
+    WHERE name >= ?1 AND name < ?2 ORDER BY name LIMIT ?3";
 const SEEK_OBJECT: &str = "SELECT key, generation, len, etag FROM objects
     WHERE bucket = ?1 AND key >= ?2 AND key < ?3 ORDER BY key LIMIT 1";
+
+pub struct BucketPage {
+    pub names: Vec<String>,
+    /// Last emitted name, present only when at least one more match exists.
+    pub next_after: Option<String>,
+}
 
 /// Selection and position for a page of objects and common prefixes.
 pub struct ListObjects<'a> {
@@ -56,17 +65,40 @@ impl Store {
     /// Lists buckets in BLOB order. Returns `None` if more than
     /// [MAX_BUCKETS_PER_LIST] buckets exist.
     pub fn list_buckets(&self) -> Result<Option<Vec<String>>, Error> {
-        let catalog = self.catalog()?;
-        let mut query = catalog.prepare("SELECT name FROM buckets ORDER BY name LIMIT ?1")?;
-        let mut rows = query.query([MAX_BUCKETS_PER_LIST + 1])?;
-        let mut buckets = Vec::new();
-        while let Some(row) = rows.next()? {
-            if buckets.len() == MAX_BUCKETS_PER_LIST {
-                return Ok(None);
-            }
-            buckets.push(read_name(row, MAX_BUCKET_BYTES)?);
+        let page = self.list_buckets_page("", None, MAX_BUCKETS_PER_LIST)?;
+        Ok(page.next_after.is_none().then_some(page.names))
+    }
+
+    /// Lists names matching `prefix` in BLOB order, strictly after `after`.
+    /// Reads at most the requested limit, capped at [MAX_BUCKETS_PER_PAGE],
+    /// plus one lookahead. A zero limit produces an empty page.
+    pub fn list_buckets_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BucketPage, Error> {
+        let limit = limit.min(MAX_BUCKETS_PER_PAGE);
+        let mut page = BucketPage {
+            names: Vec::new(),
+            next_after: None,
+        };
+        if limit == 0 || prefix.len() > MAX_BUCKET_BYTES {
+            return Ok(page);
         }
-        Ok(Some(buckets))
+        let lower = after.map(after_key);
+        let lower = prefix.as_bytes().max(lower.as_deref().unwrap_or_default());
+        let catalog = self.catalog()?;
+        let mut query = catalog.prepare(SEEK_BUCKETS)?;
+        let mut rows = query.query(params![lower, prefix_end(prefix), limit + 1])?;
+        while let Some(row) = rows.next()? {
+            if page.names.len() == limit {
+                page.next_after = page.names.last().cloned();
+                break;
+            }
+            page.names.push(read_name(row, MAX_BUCKET_BYTES)?);
+        }
+        Ok(page)
     }
 
     /// Reads at most one indexed row per result, plus one lookahead and, when
@@ -292,16 +324,56 @@ mod tests {
     }
 
     #[test]
-    fn bucket_limit_returns_an_explicit_overflow() {
+    fn bucket_pages_seek_the_legacy_primary_key() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path()).unwrap();
-        for id in 0..MAX_BUCKETS_PER_LIST {
-            store.create_bucket(&format!("bucket-{id:04}")).unwrap();
+        {
+            let mut catalog = store.catalog().unwrap();
+            let plan = catalog
+                .query_row(
+                    &format!("EXPLAIN QUERY PLAN {SEEK_BUCKETS}"),
+                    params![b"bucket-".as_slice(), b"bucket.".as_slice(), 1],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap();
+            assert!(
+                plan.contains("USING PRIMARY KEY (name>? AND name<?)"),
+                "{plan}"
+            );
+            let transaction = catalog.transaction().unwrap();
+            {
+                let mut insert = transaction
+                    .prepare("INSERT INTO buckets VALUES (?1)")
+                    .unwrap();
+                for id in (0..=MAX_BUCKETS_PER_LIST).rev() {
+                    insert
+                        .execute([format!("bucket-{id:04}").as_bytes()])
+                        .unwrap();
+                }
+                insert.execute([b"bucket.legacy".as_slice()]).unwrap();
+            }
+            transaction.commit().unwrap();
         }
-        let buckets = store.list_buckets().unwrap().unwrap();
-        assert_eq!(buckets.len(), MAX_BUCKETS_PER_LIST);
-        assert_eq!(buckets.first().map(String::as_str), Some("bucket-0000"));
-        store.create_bucket("one-more").unwrap();
+        drop(store);
+        let store = Store::open(directory.path()).unwrap();
         assert!(store.list_buckets().unwrap().is_none());
+
+        let page = store
+            .list_buckets_page("bucket-", None, MAX_BUCKETS_PER_LIST)
+            .unwrap();
+        let expected = (0..MAX_BUCKETS_PER_LIST).map(|id| format!("bucket-{id:04}"));
+        assert!(page.names.into_iter().eq(expected));
+        assert_eq!(page.next_after.as_deref(), Some("bucket-0999"));
+        let last = store
+            .list_buckets_page("bucket-", page.next_after.as_deref(), 1)
+            .unwrap();
+        assert_eq!(last.names, ["bucket-1000"]);
+        assert_eq!(last.next_after, None);
+
+        let empty = store
+            .list_buckets_page("bucket-", Some("bucket.legacy"), 1)
+            .unwrap();
+        assert!(empty.names.is_empty());
+        assert_eq!(empty.next_after, None);
     }
 }

@@ -17,8 +17,18 @@ jobs:
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable test --locked --workspace --all-targets
       - run: cargo +stable test --locked --workspace --doc
+      - name: Verify the disk reserve on an 8 MiB tmpfs
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export STRATA_TEST_TMPFS="$(mktemp -d "$RUNNER_TEMP/strata-volume.XXXXXX")"
+          sudo mount -t tmpfs -o size=8m,mode=1777 tmpfs "$STRATA_TEST_TMPFS"
+          trap 'sudo umount "$STRATA_TEST_TMPFS" && rmdir "$STRATA_TEST_TMPFS"' EXIT
+          cargo +stable test --locked -p strata-store --lib tmpfs -- --ignored --test-threads=1
       - run: cargo +stable run --release --locked --example profile -- README.md
       - run: python tools/profile_corpus.py target/release/examples/profile${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: cargo +stable build --locked --bin strata-server --bin strata-admin -p strata-server -p strata-store
       - run: python -m pip install boto3==1.36.0 botocore==1.36.0
       - run: python tools/s3_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }} --admin target/debug/strata-admin${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: python tools/s3_listing_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: python tools/s3_conditions_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}

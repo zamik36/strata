@@ -1,12 +1,14 @@
-"""Verify Strata listing through boto3 and AWS CLI against a fresh local server."""
+"""Verify Strata listing through boto3 and AWS CLI, including a large legacy catalog."""
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
 import socket
+import sqlite3
 import subprocess
 import tempfile
 from urllib.error import HTTPError
@@ -36,6 +38,10 @@ def keys(page):
     return [item["Key"] for item in page.get("Contents", [])]
 
 
+def bucket_names(page):
+    return [item["Name"] for item in page.get("Buckets", [])]
+
+
 def exercise(binary, aws, directory):
     with socket.socket() as available:
         available.bind(("127.0.0.1", 0))
@@ -52,6 +58,7 @@ def exercise(binary, aws, directory):
         AWS_REQUEST_CHECKSUM_CALCULATION="when_required",
         AWS_RESPONSE_CHECKSUM_VALIDATION="when_required",
         AWS_EC2_METADATA_DISABLED="true",
+        AWS_PAGER="",
         NO_PROXY="127.0.0.1,localhost",
     )
     for var in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"):
@@ -67,10 +74,10 @@ def exercise(binary, aws, directory):
         proxies={},
     )
 
-    def client(signing_secret):
+    def client(signing_secret, signing_access=access):
         return boto3.client(
             "s3", endpoint_url=endpoint, region_name="us-east-1", config=config,
-            aws_access_key_id=access, aws_secret_access_key=signing_secret,
+            aws_access_key_id=signing_access, aws_secret_access_key=signing_secret,
         )
 
     def raw(path, *, expected=200, signed=True, headers=None):
@@ -88,7 +95,7 @@ def exercise(binary, aws, directory):
 
     def cli(*args):
         result = subprocess.run(
-            [aws, "--no-cli-pager", "--endpoint-url", endpoint, "--output", "json", *args],
+            [aws, "--endpoint-url", endpoint, "--output", "json", *args],
             env=env, check=True, stdout=subprocess.PIPE, timeout=30,
         )
         return json.loads(result.stdout)
@@ -106,7 +113,7 @@ def exercise(binary, aws, directory):
         assert not sdk.list_buckets().get("Buckets")
         for name in (bucket, other):
             sdk.create_bucket(Bucket=name)
-        assert [item["Name"] for item in sdk.list_buckets()["Buckets"]] == [other, bucket]
+        assert bucket_names(sdk.list_buckets()) == [other, bucket]
         assert sdk.list_objects_v2(Bucket=other)["KeyCount"] == 0
         for key in listing_keys + cli_keys:
             sdk.put_object(Bucket=bucket, Key=key, Body=payload)
@@ -159,10 +166,36 @@ def exercise(binary, aws, directory):
         expect_error(lambda: sdk.list_objects_v2(Bucket=bucket, FetchOwner=True), "NotImplemented")
         expect_error(lambda: sdk.list_objects_v2(Bucket=bucket, Delimiter="."), "NotImplemented")
         expect_error(lambda: sdk.list_objects_v2(Bucket=bucket, RequestPayer="requester"), "NotImplemented")
-        expect_error(lambda: sdk.list_buckets(MaxBuckets=1), "NotImplemented")
+        bucket_page = sdk.list_buckets(MaxBuckets=1)
+        assert bucket_names(bucket_page) == [other]
+        bucket_token = bucket_page["ContinuationToken"]
+        final_bucket_page = sdk.list_buckets(ContinuationToken=bucket_token)
+        assert bucket_names(final_bucket_page) == [bucket]
+        assert "ContinuationToken" not in final_bucket_page
+        assert final_bucket_page["Owner"] == bucket_page["Owner"]
+        assert bucket_names(sdk.list_buckets(ContinuationToken=bucket_token)) == [bucket]
+        for invalid in (-1, 0, 10001):
+            error = raw(f"/?max-buckets={invalid}", expected=400)
+            assert error.findtext("Code") == "InvalidArgument"
+        replacement = "A" if bucket_token[4] != "A" else "B"
+        for invalid in ("", "!", "q" * 1025, bucket_token[:4] + replacement + bucket_token[5:]):
+            expect_error(lambda: sdk.list_buckets(ContinuationToken=invalid), "InvalidArgument")
+        expect_error(lambda: sdk.list_buckets(BucketRegion="us-west-2"), "InvalidArgument")
+        for key in ("bucket-like", "bucket-like-next"):
+            sdk.put_object(Bucket=other, Key=key, Body=payload)
+        other_objects = {"Bucket": other, "Prefix": "bucket-like", "MaxKeys": 1}
+        other_token = sdk.list_objects_v2(**other_objects)["NextContinuationToken"]
+        expect_error(lambda: sdk.list_buckets(ContinuationToken=other_token), "InvalidArgument")
+        expect_error(
+            lambda: sdk.list_objects_v2(**other_objects, ContinuationToken=bucket_token),
+            "InvalidArgument",
+        )
         expect_error(lambda: client("wrong-secret").list_objects_v2(Bucket=bucket), "SignatureDoesNotMatch")
         expect_error(lambda: client("wrong-secret").list_buckets(), "SignatureDoesNotMatch")
         raw("/", expected=403, signed=False)
+        raw("/?max-buckets=1&x-id=ListBuckets")
+        raw("/?max-buckets=1&max-buckets=2", expected=400)
+        raw("/?unexpected=a", expected=501)
         raw(f"/{bucket}?list-type=2&unexpected=a", expected=501)
         raw(f"/{bucket}?list-type=2&prefix=a&prefix=b", expected=400)
         raw(f"/{bucket}/a?prefix=a", expected=501)
@@ -190,22 +223,61 @@ def exercise(binary, aws, directory):
         expect_error(lambda: sdk.list_objects_v2(Bucket=bucket, Prefix=longest_key + "x"), "InvalidArgument")
 
         if aws:
-            assert [item["Name"] for item in cli("s3api", "list-buckets")["Buckets"]] == [other, bucket]
             command = ("s3api", "list-objects-v2", "--bucket", bucket, "--prefix", "cli/", "--page-size", "1")
             assert keys(cli(*command)) == cli_keys
             partial = cli(*command, "--max-items", "2")
             assert keys(partial) == cli_keys[:2]
             assert keys(cli(*command, "--starting-token", partial["NextToken"])) == cli_keys[2:]
             listing = subprocess.run(
-                [aws, "--no-cli-pager", "--endpoint-url", endpoint, "s3", "ls", f"s3://{bucket}/cli/",
+                [aws, "--endpoint-url", endpoint, "s3", "ls", f"s3://{bucket}/cli/",
                  "--page-size", "1"],
                 env=env, check=True, stdout=subprocess.PIPE, text=True, timeout=30,
             )
             assert [line.split()[-1] for line in listing.stdout.splitlines()] == ["01", "02", "03"]
 
+    legacy_names = [f"legacy-{index:04}" for index in range(1001)]
+    expected_names = sorted([bucket, other, *legacy_names])
+    # Seed v1 bucket rows directly while the server is stopped.
+    with closing(sqlite3.connect(root / "catalog.sqlite3")) as catalog, catalog:
+        catalog.executemany("INSERT INTO buckets (name) VALUES (?)",
+                            ((name.encode(),) for name in reversed(legacy_names)))
+
     with running_server(binary, root, port, env):
         assert keys(sdk.list_objects_v2(**scope, ContinuationToken=token)) == ["a0"]
-    print("boto3: ListBuckets, ListObjectsV2, page size 1, XML and rejection checks passed")
+        assert bucket_names(sdk.list_buckets(ContinuationToken=bucket_token)) == expected_names[1:1001]
+        default_pages = list(sdk.get_paginator("list_buckets").paginate())
+        assert [bucket_names(page) for page in default_pages] == [expected_names[:1000], expected_names[1000:]]
+        assert "ContinuationToken" in default_pages[0] and "ContinuationToken" not in default_pages[1]
+        assert bucket_names(sdk.list_buckets(MaxBuckets=10000)) == expected_names
+        bucket_scope = {"Prefix": "legacy-", "BucketRegion": "us-east-1"}
+        pages = list(sdk.get_paginator("list_buckets").paginate(
+            **bucket_scope, PaginationConfig={"PageSize": 250},
+        ))
+        assert [len(bucket_names(page)) for page in pages] == [250, 250, 250, 250, 1]
+        assert [name for page in pages for name in bucket_names(page)] == legacy_names
+        assert all(page["Prefix"] == "legacy-" for page in pages)
+        scoped_token = pages[0]["ContinuationToken"]
+        for changed in ({"Prefix": "legacy-0", "BucketRegion": "us-east-1"}, {"Prefix": "legacy-"}):
+            expect_error(lambda: sdk.list_buckets(**changed, ContinuationToken=scoped_token), "InvalidArgument")
+        if aws:
+            command = ("s3api", "list-buckets")
+            assert bucket_names(cli(*command)) == expected_names
+            paginated = (*command, "--prefix", "legacy-", "--page-size", "250")
+            partial = cli(*paginated, "--max-items", "251")
+            assert bucket_names(partial) == legacy_names[:251]
+            assert bucket_names(cli(*paginated, "--starting-token", partial["NextToken"])) == legacy_names[251:]
+
+    for changed_access, changed_secret in ((access + "-other", secret), (access, secrets.token_urlsafe(32))):
+        changed_env = env | {"AWS_ACCESS_KEY_ID": changed_access, "AWS_SECRET_ACCESS_KEY": changed_secret}
+        changed_sdk = client(changed_secret, changed_access)
+        with running_server(binary, root, port, changed_env):
+            assert bucket_names(changed_sdk.list_buckets(**bucket_scope, MaxBuckets=1)) == legacy_names[:1]
+            expect_error(
+                lambda: changed_sdk.list_buckets(**bucket_scope, ContinuationToken=scoped_token),
+                "InvalidArgument",
+            )
+
+    print("boto3: legacy ListBuckets pagination, token scope, ListObjectsV2 and XML passed")
     if aws:
         print("AWS CLI: s3api list-buckets, automatic pagination, next-token resume and s3 ls passed")
 
