@@ -1,0 +1,14 @@
+[package]
+name = "strata-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+
+[dependencies]
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+s3s = "=0.17.0"
+strata-store = { path = "../store" }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

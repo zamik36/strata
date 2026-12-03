@@ -247,7 +247,7 @@ fn input_and_catalog_write_failures_preserve_published_object() {
         fs::read_dir(dir.path().join(GENERATIONS_DIR))
             .unwrap()
             .count(),
-        3
+        2 // Current generation and the sealed but unpublished catalog failure.
     );
 }
 
@@ -392,6 +392,16 @@ fn writer_child() {
     };
     let root = Path::new(&root);
     match std::env::var("STRATA_STORE_TEST_MODE").unwrap().as_str() {
+        "barrier" => {
+            let store = Store::open(root).unwrap();
+            let point = std::env::var("STRATA_STORE_TEST_POINT").unwrap();
+            let result = if point.starts_with("put.") {
+                store.put("b", "k", &b"new"[..], None).map(|_| ())
+            } else {
+                store.delete("b", "k")
+            };
+            assert!(matches!(result, Err(Error::Io(_))), "barrier missed: {result:?}");
+        }
         "locked" => assert!(matches!(Store::open(root), Err(Error::AlreadyOpen))),
         "partial" => {
             struct ExitOnRead;
@@ -415,5 +425,129 @@ fn writer_child() {
             std::process::exit(0);
         }
         mode => panic!("unexpected child mode {mode}"),
+    }
+}
+
+pub(super) fn at_boundary(point: &str) -> io::Result<()> {
+    if std::env::var("STRATA_STORE_TEST_POINT").as_deref() == Ok(point) {
+        if std::env::var("STRATA_STORE_TEST_ACTION").as_deref() == Ok("exit") {
+            std::process::exit(42);
+        }
+        return Err(io::Error::other("injected sync failure"));
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_full_does_not_publish_a_partial_catalog_entry() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "keep", &b"old"[..], None).unwrap();
+    let catalog = store.catalog().unwrap();
+    let pages: i64 = catalog.pragma_query_value(None, "page_count", |row| row.get(0)).unwrap();
+    catalog.pragma_update(None, "max_page_count", pages).unwrap();
+    drop(catalog);
+
+    // Force the SQLite pager to allocate more pages at publication.
+    let key = "k".repeat(256 * 1024);
+    let result = store.put("b", &key, &b"complete bytes"[..], None);
+    assert!(matches!(result, Err(Error::Sqlite(ref error)) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)), "{result:?}");
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert!(matches!(store.get("b", &key), Err(Error::NoSuchKey)));
+    assert_eq!(body(store.get("b", "keep").unwrap()), b"old");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires STRATA_TEST_TMPFS pointing to a dedicated 8 MiB Linux tmpfs"]
+fn tiny_volume_failed_overwrite_leaves_room_for_delete() {
+    let mount = PathBuf::from(std::env::var_os("STRATA_TEST_TMPFS").unwrap());
+    assert_eq!(rustix::fs::statfs(&mount).unwrap().f_type, 0x0102_1994);
+    let stats = rustix::fs::statvfs(&mount).unwrap();
+    assert_eq!(stats.f_blocks * stats.f_frsize, 8 * 1024 * 1024);
+    let dir = tempfile::tempdir_in(mount).unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "k", &b"old"[..], None).unwrap();
+    let mut noise = vec![0; 9 * 1024 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    assert!(matches!(store.put("b", "k", &noise[..], None),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::StorageFull));
+    assert_eq!(body(store.get("b", "k").unwrap()), b"old");
+    assert_eq!(fs::read_dir(dir.path().join(GENERATIONS_DIR)).unwrap().count(), 1);
+    store.delete("b", "k").unwrap();
+    drop(store);
+    assert!(matches!(Store::open(dir.path()).unwrap().get("b", "k"), Err(Error::NoSuchKey)));
+}
+
+#[test]
+fn get_checks_generation_identity_and_legacy_content() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "one", &b"abc"[..], None).unwrap();
+    store.put("b", "two", &b"xyz"[..], None).unwrap();
+    let path_for = |key: &str| {
+        let id = store.catalog().unwrap().query_row(
+            "SELECT generation FROM objects WHERE bucket=?1 AND key=?2",
+            params![b"b".as_slice(), key.as_bytes()],
+            |r| r.get::<_, GenerationId>(0),
+        ).unwrap();
+        store.generation_path(id)
+    };
+    let path = path_for("one");
+    fs::copy(path_for("two"), &path).unwrap();
+    assert!(matches!(store.get("b", "one"), Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
+
+    // Independent v1 wire fixture, including a valid raw frame and index.
+    let legacy = |data: &[u8; 3]| {
+        let mut bytes = b"STF\x01\0\x03\0\0\0".to_vec();
+        bytes.extend(data);
+        bytes.extend(*blake3::hash(&bytes).as_bytes());
+        let mut index = (bytes.len() as u64).to_le_bytes().to_vec();
+        index.extend(b"STG\x01");
+        index.extend(3u64.to_le_bytes());
+        let seal = blake3::hash(&index);
+        bytes.extend(index);
+        bytes.extend(*seal.as_bytes());
+        bytes
+    };
+    fs::write(&path, legacy(b"abc")).unwrap();
+    assert_eq!(body(store.get("b", "one").unwrap()), b"abc");
+    fs::write(&path, legacy(b"xyz")).unwrap();
+    assert!(matches!(store.get("b", "one"), Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
+}
+
+#[test]
+fn interrupted_mutations_recover_at_commit_boundaries() {
+    for (point, action, expected) in [
+        ("put.file_sync", "error", Some(b"old")),
+        ("put.dir_sync", "error", Some(b"old")),
+        ("put.before_commit", "exit", Some(b"old")),
+        ("put.after_commit", "exit", Some(b"new")),
+        ("delete.before_commit", "exit", Some(b"old")),
+        ("delete.after_commit", "exit", None),
+    ] {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.create_bucket("b").unwrap();
+        store.put("b", "k", &b"old"[..], None).unwrap();
+        drop(store);
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::writer_child", "--ignored", "--nocapture"])
+            .env("STRATA_STORE_TEST_ROOT", dir.path())
+            .env("STRATA_STORE_TEST_MODE", "barrier")
+            .env("STRATA_STORE_TEST_POINT", point)
+            .env("STRATA_STORE_TEST_ACTION", action)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(if action == "exit" { 42 } else { 0 }), "{point}: {output:?}");
+        let store = Store::open(dir.path()).unwrap();
+        match expected {
+            Some(bytes) => assert_eq!(&body(store.get("b", "k").unwrap()), bytes, "{point}"),
+            None => assert!(matches!(store.get("b", "k"), Err(Error::NoSuchKey))),
+        }
     }
 }

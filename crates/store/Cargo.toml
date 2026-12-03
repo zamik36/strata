@@ -5,7 +5,6 @@ edition = "2024"
 
 [dependencies]
 blake3 = "1"
-getrandom = { version = "0.4", features = ["std"] }
 md5 = "0.8"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "fallible_uint"] }
 strata-generation = { path = "../generation" }
@@ -13,3 +12,6 @@ tempfile = "3"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+fs4 = "1.1.1"

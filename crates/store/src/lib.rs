@@ -9,7 +9,7 @@
 //!
 //! Catalog version 1 has SQLite application ID `0x53545241` and user version
 //! `1`. Its schema is in `schema.sql`. Bucket names and object keys are exact
-//! UTF-8 bytes stored as BLOBs. Each object row refers to a random 16-byte
+//! UTF-8 bytes stored as BLOBs. Each object row refers to a 16-byte
 //! generation ID. The lowercase hex ID followed by `.gen` is the basename of
 //! a [strata-generation] file. The ETag column stores the raw 16-byte MD5 of
 //! the plaintext. The generation format limits each object to 4 GiB. Opening
@@ -41,9 +41,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use strata_generation::{Generation, write_generation};
+use strata_generation::{Generation, write_sealed_generation};
 
 pub mod maintenance;
+mod space;
 
 const APPLICATION_ID: i32 = 0x5354_5241;
 const SCHEMA_VERSION: i32 = 1;
@@ -52,6 +53,14 @@ const LOCK_FILE: &str = "writer.lock";
 const GENERATIONS_DIR: &str = "generations";
 
 type GenerationId = [u8; 16];
+
+// Only the unit-test binary can interrupt a mutation at these boundaries.
+macro_rules! storage_boundary {
+    ($point:literal) => {
+        #[cfg(test)]
+        tests::at_boundary($point)?;
+    };
+}
 
 /// Errors from the catalog, generation files, or named objects.
 #[derive(Debug)]
@@ -140,6 +149,7 @@ impl ObjectReader {
 pub struct Store {
     catalog: Mutex<Connection>,
     generations: PathBuf,
+    space: space::SpaceBudget,
     // Drop the SQLite connection before releasing the process lock.
     _writer_lock: File,
 }
@@ -169,6 +179,7 @@ impl Store {
         Ok(Self {
             catalog: Mutex::new(catalog),
             generations,
+            space: space::SpaceBudget::new(),
             _writer_lock: writer_lock,
         })
     }
@@ -201,19 +212,24 @@ impl Store {
     ) -> Result<ObjectMeta, Error> {
         self.head_bucket(bucket)?;
 
-        let mut id = GenerationId::default();
-        getrandom::fill(&mut id).map_err(io::Error::other)?;
-        let mut file = File::create_new(self.generation_path(id))?;
+        let mut file = self.space.with_metadata(&self.generations, || {
+            tempfile::Builder::new().prefix(".put-").tempfile_in(&self.generations)
+        })?;
         let mut input = HashingReader {
             input,
             context: md5::Context::new(),
         };
-        let len = write_generation(&mut input, &mut file)?;
+        let (len, id) = write_sealed_generation(&mut input, self.space.writer(&self.generations, file.as_file_mut()))?;
         let etag = input.context.finalize();
-        file.sync_all()?;
-        drop(file);
+        storage_boundary!("put.file_sync");
+        file.as_file().sync_all()?;
+        drop(self.space.with_metadata(&self.generations, || {
+            file.persist_noclobber(self.generation_path(id)).map_err(|error| error.error)
+        })?);
+        storage_boundary!("put.dir_sync");
         sync_dir(&self.generations)?;
 
+        storage_boundary!("put.before_commit");
         self.catalog()?.execute(
             "INSERT INTO objects (bucket, key, generation, len, etag, content_type)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -229,6 +245,7 @@ impl Store {
             ],
         )?;
 
+        storage_boundary!("put.after_commit");
         Ok(ObjectMeta {
             len,
             etag: format!("{etag:x}"),
@@ -265,13 +282,28 @@ impl Store {
         };
 
         // Files cannot disappear due to a concurrent PUT or DELETE.
-        let generation = Generation::open(File::open(self.generation_path(id))?)?;
+        let mut generation = Generation::open(File::open(self.generation_path(id))?)?;
         if generation.len() != len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "generation length differs from catalog",
             )
             .into());
+        }
+        match generation.id() {
+            Some(actual) if actual != id => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "generation ID differs from catalog").into());
+            }
+            None => {
+                // Legacy v1 lacks an ordered frame commitment. Verify the whole
+                // plaintext against its catalog ETag before returning any range.
+                let mut digest = md5::Context::new();
+                generation.copy_range(0..len, &mut digest)?;
+                if digest.finalize().0 != etag {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "legacy generation ETag differs from catalog").into());
+                }
+            }
+            Some(_) => {}
         }
         let meta = ObjectMeta {
             len,
@@ -286,10 +318,12 @@ impl Store {
     pub fn delete(&self, bucket: &str, key: &str) -> Result<(), Error> {
         let catalog = self.catalog()?;
         require_bucket(&catalog, bucket.as_bytes())?;
+        storage_boundary!("delete.before_commit");
         catalog.execute(
             "DELETE FROM objects WHERE bucket = ?1 AND key = ?2",
             params![bucket.as_bytes(), key.as_bytes()],
         )?;
+        storage_boundary!("delete.after_commit");
         Ok(())
     }
 

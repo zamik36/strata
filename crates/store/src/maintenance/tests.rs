@@ -208,16 +208,17 @@ fn restore_checks_generation_index_and_later_frame_even_with_matching_hash() {
     for (field, expected) in [
         ("version", "unsupported generation magic or version"),
         ("index", "generation index checksum mismatch"),
-        ("frame", "Strata frame checksum mismatch"),
+        ("frame", "generation slot checksum mismatch"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let snapshot = snapshot_with_object(dir.path());
         let path = generation(&snapshot);
         let mut bytes = fs::read(&path).unwrap();
-        let index = bytes.len() - 44 - 16;
+        // v2 footer (60 bytes), preceded by two 40-byte slot entries.
+        let index = bytes.len() - 60 - 2 * 40;
         let second_frame = u64::from_le_bytes(bytes[index..index + 8].try_into().unwrap()) as usize;
         let pos = match field {
-            "version" => index + 16 + 3,
+            "version" => bytes.len() - 44 + 3,
             "index" => index,
             "frame" => second_frame + 9,
             _ => unreachable!(),
@@ -247,6 +248,10 @@ fn catalog_validation_applies_to_export_and_restore() {
         (
             "CREATE VIEW unexpected AS SELECT * FROM objects",
             "unsupported store catalog format",
+        ),
+        (
+            "PRAGMA ignore_check_constraints = ON; UPDATE objects SET len = -1",
+            "invalid object length",
         ),
         (
             "UPDATE objects SET len = len + 1",

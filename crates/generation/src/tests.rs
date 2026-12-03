@@ -11,14 +11,26 @@ fn write(input: &[u8]) -> Vec<u8> {
     stored
 }
 
-fn append_index(stored: &mut Vec<u8>, ends: impl IntoIterator<Item = u64>, logical_len: u64) {
+fn append_v1_metadata(stored: &mut Vec<u8>, ends: impl IntoIterator<Item = u64>, logical_len: u64) {
     let index_start = stored.len();
     for end in ends {
         stored.extend_from_slice(&end.to_le_bytes());
     }
-    let prefix = footer_prefix(logical_len);
-    let digest = index_digest(&stored[index_start..], &prefix);
-    stored.extend_from_slice(&prefix);
+    let mut digest = blake3::Hasher::new();
+    digest.update(&stored[index_start..]);
+    stored.extend_from_slice(b"STG\x01");
+    stored.extend_from_slice(&logical_len.to_le_bytes());
+    digest.update(&stored[stored.len() - 12..]);
+    stored.extend_from_slice(digest.finalize().as_bytes());
+}
+
+fn append_v2_metadata(stored: &mut Vec<u8>, index: &[u8], logical_len: u64) {
+    let nonce = [0x12; NONCE_LEN];
+    let header = footer_header(MAGIC_V2, logical_len);
+    let digest = sealed_digest(&header, &nonce, index);
+    stored.extend_from_slice(index);
+    stored.extend_from_slice(&nonce);
+    stored.extend_from_slice(&header);
     stored.extend_from_slice(digest.as_bytes());
 }
 
@@ -32,10 +44,11 @@ fn assert_invalid(stored: &[u8]) {
 #[test]
 fn empty_object_has_no_frames() {
     let stored = write(&[]);
-    let [prefix, digest] = [&stored[..FOOTER_PREFIX_LEN], &stored[FOOTER_PREFIX_LEN..]];
-    assert_eq!(stored.len(), FOOTER_LEN);
-    assert_eq!(prefix, b"STG\x01\0\0\0\0\0\0\0\0");
-    assert_eq!(digest, blake3::hash(prefix).as_bytes());
+    assert_eq!(stored.len(), FOOTER_V2_LEN);
+    let (nonce, tail) = stored.split_at(NONCE_LEN);
+    let (header, digest) = tail.split_at(FOOTER_HEADER_LEN);
+    assert_eq!(header, b"STG\x02\0\0\0\0\0\0\0\0");
+    assert_eq!(digest, blake3::hash(&[header, nonce].concat()).as_bytes());
 
     let mut generation = Generation::open(Cursor::new(stored)).unwrap();
     assert_eq!(generation.len(), 0);
@@ -45,6 +58,58 @@ fn empty_object_has_no_frames() {
     generation.copy_range(0..0, &mut result).unwrap();
     assert!(result.is_empty());
     assert_invalid(&[]);
+}
+
+#[test]
+fn identical_inputs_receive_distinct_verified_ids() {
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    let (first_len, first_id) = write_sealed_generation(&b"abc"[..], &mut first).unwrap();
+    let (second_len, second_id) = write_sealed_generation(&b"abc"[..], &mut second).unwrap();
+    assert_eq!((first_len, second_len), (3, 3));
+    assert_ne!(first_id, second_id);
+
+    let footer_start = first.len() - FOOTER_V2_LEN;
+    assert_eq!(first[..footer_start], second[..footer_start]);
+    for (stored, id) in [(first, first_id), (second, second_id)] {
+        let index = &stored[footer_start - ENTRY_V2_LEN..footer_start];
+        let (nonce, tail) = stored[footer_start..].split_at(NONCE_LEN);
+        let (header, digest) = tail.split_at(FOOTER_HEADER_LEN);
+        assert_eq!(
+            digest,
+            blake3::hash(&[header, nonce, index].concat()).as_bytes()
+        );
+        assert_eq!(id, digest[..16]);
+        assert_eq!(
+            Generation::open(Cursor::new(stored)).unwrap().id(),
+            Some(id)
+        );
+    }
+}
+
+#[test]
+fn version_1_can_be_read_without_a_generation_id() {
+    let mut empty = Vec::new();
+    append_v1_metadata(&mut empty, [], 0);
+    let generation = Generation::open(Cursor::new(empty)).unwrap();
+    assert!(generation.is_empty());
+    assert_eq!(generation.id(), None);
+
+    let mut stored = strata_frame::encode(&vec![b'a'; SLOT_LEN]).unwrap();
+    let first_end = stored.len() as u64;
+    stored.extend_from_slice(&strata_frame::encode(b"tail").unwrap());
+    let second_end = stored.len() as u64;
+    let len = SLOT_LEN_U64 + 4;
+    append_v1_metadata(&mut stored, [first_end, second_end], len);
+
+    let mut generation = Generation::open(Cursor::new(stored)).unwrap();
+    assert_eq!(generation.id(), None);
+    assert_eq!(generation.len(), len);
+    let mut result = Vec::new();
+    generation
+        .copy_range(SLOT_LEN_U64 - 2..len, &mut result)
+        .unwrap();
+    assert_eq!(result, b"aatail");
 }
 
 #[test]
@@ -79,7 +144,7 @@ fn short_input_reads_fill_slots() {
     assert_eq!(len, input.len() as u64);
 
     let mut generation = Generation::open(Cursor::new(stored)).unwrap();
-    assert_eq!(generation.index.len(), 2 * OFFSET_LEN);
+    assert_eq!(generation.index.len(), 2 * ENTRY_V2_LEN);
     assert_eq!(generation.len(), len);
     let mut result = Vec::new();
     generation.copy_range(0..len, &mut result).unwrap();
@@ -93,9 +158,12 @@ fn open_and_range_reads_stay_within_their_byte_budgets() {
     input.extend(std::iter::repeat_n(b'C', SLOT_LEN));
     input.extend_from_slice(b"raw");
     let stored = write(&input);
-    let footer_start = stored.len() - FOOTER_LEN;
-    let index_start = footer_start - 4 * OFFSET_LEN;
-    let metadata = [index_start..footer_start, footer_start..stored.len()];
+    let footer_tail_start = stored.len() - FOOTER_TAIL_LEN;
+    let index_start = stored.len() - FOOTER_V2_LEN - 4 * ENTRY_V2_LEN;
+    let metadata = [
+        index_start..footer_tail_start,
+        footer_tail_start..stored.len(),
+    ];
     let mut reader = GuardedReader::new(stored, metadata.to_vec());
     reader.bytes.set_position(1);
     let mut generation = Generation::open(reader).unwrap();
@@ -149,12 +217,15 @@ fn open_and_range_reads_stay_within_their_byte_budgets() {
 #[test]
 fn metadata_corruption_and_truncation_are_rejected() {
     let stored = write(b"abc");
-    let index_start = stored.len() - FOOTER_LEN - OFFSET_LEN;
-    let footer_start = stored.len() - FOOTER_LEN;
+    let footer_start = stored.len() - FOOTER_V2_LEN;
+    let index_start = footer_start - ENTRY_V2_LEN;
+    let footer_tail_start = footer_start + NONCE_LEN;
     for byte in [
         index_start,
-        footer_start + 3,
-        footer_start + 4,
+        index_start + OFFSET_LEN,
+        footer_start,
+        footer_tail_start + 3,
+        footer_tail_start + 4,
         stored.len() - 1,
     ] {
         let mut corrupt = stored.clone();
@@ -167,6 +238,21 @@ fn metadata_corruption_and_truncation_are_rejected() {
     let mut trailing = stored;
     trailing.push(0);
     assert_invalid(&trailing);
+}
+
+#[test]
+fn index_from_another_generation_is_rejected() {
+    let mut stored = write(b"abc");
+    let other = write(b"xyz");
+    assert_eq!(stored.len(), other.len());
+    let index_end = stored.len() - FOOTER_V2_LEN;
+    let index = index_end - ENTRY_V2_LEN..index_end;
+    assert_eq!(
+        stored[index.start..index.start + OFFSET_LEN],
+        other[index.start..index.start + OFFSET_LEN]
+    );
+    stored[index.clone()].copy_from_slice(&other[index]);
+    assert_invalid(&stored);
 }
 
 #[test]
@@ -185,8 +271,17 @@ fn invalid_bounds_are_rejected_even_with_a_matching_checksum() {
         (84, vec![42, 41], SLOT_LEN_U64 + 1),
     ];
     for (payload_len, ends, logical_len) in cases {
+        let mut legacy = vec![0; payload_len];
+        append_v1_metadata(&mut legacy, ends.iter().copied(), logical_len);
+        assert_invalid(&legacy);
+
         let mut stored = vec![0; payload_len];
-        append_index(&mut stored, ends, logical_len);
+        let mut index = Vec::new();
+        for end in ends {
+            index.extend_from_slice(&end.to_le_bytes());
+            index.extend_from_slice(&[0; blake3::OUT_LEN]);
+        }
+        append_v2_metadata(&mut stored, &index, logical_len);
         assert_invalid(&stored);
     }
 
@@ -216,7 +311,7 @@ fn frame_corruption_is_detected_only_when_the_frame_is_read() {
     let mut input = vec![b'a'; SLOT_LEN];
     input.extend_from_slice(b"tail");
     let mut stored = write(&input);
-    let index_start = stored.len() - FOOTER_LEN - 2 * OFFSET_LEN;
+    let index_start = stored.len() - FOOTER_V2_LEN - 2 * ENTRY_V2_LEN;
     let first_frame_end = read_u64(&stored[index_start..index_start + OFFSET_LEN]) as usize;
     stored[first_frame_end - 1] ^= 1;
     let mut generation = Generation::open(Cursor::new(stored)).unwrap();
@@ -234,10 +329,45 @@ fn frame_corruption_is_detected_only_when_the_frame_is_read() {
 }
 
 #[test]
+fn swapping_equal_length_frames_is_detected_when_read() {
+    let mut input = vec![b'a'; SLOT_LEN];
+    input.resize(2 * SLOT_LEN, b'b');
+    input.extend_from_slice(b"tail");
+    let mut stored = write(&input);
+    let index_start = stored.len() - FOOTER_V2_LEN - 3 * ENTRY_V2_LEN;
+    let first_end = read_u64(&stored[index_start..index_start + OFFSET_LEN]) as usize;
+    let second_entry = index_start + ENTRY_V2_LEN;
+    let second_end = read_u64(&stored[second_entry..second_entry + OFFSET_LEN]) as usize;
+    let (first, second) = stored[..second_end].split_at_mut(first_end);
+    assert_eq!(first.len(), second.len());
+    first.swap_with_slice(second);
+
+    let mut generation = Generation::open(Cursor::new(stored)).unwrap();
+    let mut result = Vec::new();
+    generation
+        .copy_range(2 * SLOT_LEN_U64..input.len() as u64, &mut result)
+        .unwrap();
+    assert_eq!(result, b"tail");
+    result.clear();
+    for start in [0, SLOT_LEN_U64] {
+        assert_eq!(
+            generation
+                .copy_range(start..start + 1, &mut result)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(result.is_empty());
+    }
+}
+
+#[test]
 fn valid_frame_with_wrong_plaintext_length_is_rejected() {
     let mut stored = strata_frame::encode(b"ab").unwrap();
     let end = stored.len() as u64;
-    append_index(&mut stored, [end], 3);
+    let mut index = end.to_le_bytes().to_vec();
+    index.extend_from_slice(blake3::hash(&stored).as_bytes());
+    append_v2_metadata(&mut stored, &index, 3);
     let mut generation = Generation::open(Cursor::new(stored)).unwrap();
     assert_eq!(
         generation.copy_range(0..3, io::sink()).unwrap_err().kind(),
@@ -256,11 +386,11 @@ fn logical_limit_can_be_read_with_bounded_metadata() {
 
     let frame = strata_frame::encode(&vec![b'a'; SLOT_LEN]).unwrap();
     let index_start = frame.len() * MAX_SLOTS as usize;
-    assert_eq!(stored.len() - index_start, 128 * 1024 + FOOTER_LEN);
-    let footer_start = stored.len() - FOOTER_LEN;
+    assert_eq!(stored.len() - index_start, 640 * 1024 + FOOTER_V2_LEN);
+    let footer_tail_start = stored.len() - FOOTER_TAIL_LEN;
     let allowed = vec![
-        index_start..footer_start,
-        footer_start..stored.len(),
+        index_start..footer_tail_start,
+        footer_tail_start..stored.len(),
         index_start - frame.len()..index_start,
     ];
     let reader = GuardedReader::new(stored, allowed);

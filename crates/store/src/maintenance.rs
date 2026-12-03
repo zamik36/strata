@@ -1,4 +1,4 @@
-//! Offline snapshot export and restore for version 1 stores.
+//! Offline snapshot export, restore and garbage collection for version 1 stores.
 //!
 //! An input and the destination's parent are local, operator-controlled
 //! directories. Keep the snapshot unchanged during restore. Store writers
@@ -40,6 +40,9 @@ use crate::{
     sync_dir,
 };
 
+mod gc;
+pub use gc::{GcReport, gc};
+
 const MANIFEST: &str = "manifest";
 const MAGIC: [u8; 4] = *b"STS\x01";
 const WAL: &str = "catalog.sqlite3-wal";
@@ -50,14 +53,7 @@ const JOURNAL: &str = "catalog.sqlite3-journal";
 /// lock held until publication. SQLite checkpoints the source catalog in place.
 pub fn export(source: &Path, new_dest: &Path) -> Result<(), Error> {
     let source = checked_root(source)?;
-    let lock_path = source.join(LOCK_FILE);
-    require_file(&lock_path)?;
-    let lock = OpenOptions::new().read(true).write(true).open(lock_path)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Err(Error::AlreadyOpen),
-        Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
+    let _lock = lock_existing_store(&source)?;
 
     let input_generations = source.join(GENERATIONS_DIR);
     require_dir(&input_generations)?;
@@ -88,6 +84,17 @@ pub fn export(source: &Path, new_dest: &Path) -> Result<(), Error> {
     manifest.get_ref().sync_all()?;
     drop(manifest);
     publish(stage, &dest)
+}
+
+fn lock_existing_store(root: &Path) -> Result<File, Error> {
+    let path = root.join(LOCK_FILE);
+    require_file(&path)?;
+    let lock = OpenOptions::new().read(true).write(true).open(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(Error::AlreadyOpen),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 /// Verifies a snapshot and publishes a new, directly openable store directory.
@@ -263,11 +270,27 @@ impl Object {
 // Opening a WAL-mode database read-only may still create empty WAL/SHM files.
 fn visit_catalog(
     path: &Path,
-    mut visit: impl FnMut(Object) -> Result<(), Error>,
+    visit: impl FnMut(Object) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let catalog = open_existing_catalog(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    check_catalog_version(&catalog)?;
-    check_catalog_schema(&catalog)?;
+    let count = visit_catalog_objects(&catalog, visit)?;
+    catalog.close().map_err(|(_, error)| error)?;
+    let root = path.parent().expect("catalog in staging directory");
+    require_empty_wal(root)?;
+    for name in [WAL, SHM] {
+        if optional_file(&root.join(name))?.is_some() {
+            fs::remove_file(root.join(name))?;
+        }
+    }
+    Ok(count)
+}
+
+fn visit_catalog_objects(
+    catalog: &Connection,
+    mut visit: impl FnMut(Object) -> Result<(), Error>,
+) -> Result<u64, Error> {
+    check_catalog_version(catalog)?;
+    check_catalog_schema(catalog)?;
     let integrity: String =
         catalog.query_row("PRAGMA main.integrity_check(1)", [], |row| row.get(0))?;
     if integrity != "ok" {
@@ -298,20 +321,16 @@ fn visit_catalog(
         while let Some(row) = objects.next()? {
             check_utf8(row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?;
             catalog_text(row, 1)?;
+            let len = row.get::<_, i64>(3)?;
+            if !(0..=strata_generation::MAX_OBJECT_LEN as i64).contains(&len) {
+                return Err(invalid_data("catalog contains an invalid object length"));
+            }
             visit(Object {
                 id: row.get(2)?,
-                len: row.get(3)?,
+                len: len as u64,
                 etag: row.get(4)?,
             })?;
             count += 1;
-        }
-    }
-    catalog.close().map_err(|(_, error)| error)?;
-    let root = path.parent().expect("catalog in staging directory");
-    require_empty_wal(root)?;
-    for name in [WAL, SHM] {
-        if optional_file(&root.join(name))?.is_some() {
-            fs::remove_file(root.join(name))?;
         }
     }
     Ok(count)
@@ -336,7 +355,16 @@ fn copy_generation(
     expected: Option<FileDigest>,
 ) -> Result<FileDigest, Error> {
     let mut input = open_file(source)?;
-    let mut generation = Generation::open(&mut input)?;
+    verify_generation(object, &mut input)?;
+    input.rewind()?;
+    copy_file(input, dest, expected)
+}
+
+fn verify_generation(object: &Object, input: &mut File) -> Result<(), Error> {
+    let mut generation = Generation::open(input)?;
+    if generation.id().is_some_and(|id| id != object.id) {
+        return Err(invalid_data("generation ID differs from catalog"));
+    }
     if generation.len() != object.len {
         return Err(invalid_data("generation length differs from catalog"));
     }
@@ -345,8 +373,7 @@ fn copy_generation(
     if etag.finalize().0 != object.etag {
         return Err(invalid_data("generation ETag differs from catalog"));
     }
-    input.rewind()?;
-    copy_file(input, dest, expected)
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

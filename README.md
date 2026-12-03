@@ -2,9 +2,40 @@
 
 Проект компактного S3-совместимого хранилища на Rust для небольших команд, которым важны размер данных на диске и задержка чтения диапазона. Рабочая гипотеза — прозрачное сжатие независимых фреймов, измеримая до миграции экономия и перенос поколений без повторного сжатия.
 
-**Текущий этап — локальный движок.** Запись создаёт неизменяемое поколение, а SQLite публикует его для нового читателя. Открытый ранее читатель продолжает видеть прежние байты. Range читает только пересекающиеся фреймы. Тесты покрывают перезапуск процесса, ошибки синхронизации, битый индекс и несовместимую версию формата. Кластер и эксплуатационные гарантии при потере питания остаются в roadmap.
+**Текущий этап — локальный S3-сервер для разработки.** AWS CLI и boto3 могут записать объект, прочитать диапазон и проверить результат после перезапуска. У сервера один процесс, одна пара ключей и HTTP на loopback. Проверены перезапуск процесса и восстановление снимка на Windows и Linux. Профиль M2 с TLS, разграничение прав и кластер остаются в [roadmap](ROADMAP.md).
 
-## Запуск
+## Запуск сервера
+
+Сервер берёт тестовые учётные данные из `AWS_ACCESS_KEY_ID` и `AWS_SECRET_ACCESS_KEY`, заданных в окружении. Для клиента задайте те же значения. В первом терминале:
+
+```sh
+cargo run --locked --release -p strata-server -- --data-dir ./strata-data --listen 127.0.0.1:3900
+```
+
+Во втором терминале (PowerShell) запишите этот README и прочитайте первые 64 байта:
+
+```powershell
+$env:AWS_REQUEST_CHECKSUM_CALCULATION = 'when_required'
+$env:AWS_RESPONSE_CHECKSUM_VALIDATION = 'when_required'
+$env:AWS_DEFAULT_REGION = 'us-east-1'
+$endpoint = 'http://127.0.0.1:3900'
+aws --endpoint-url $endpoint s3api create-bucket --bucket demo-bucket
+aws --endpoint-url $endpoint s3api put-object --bucket demo-bucket --key readme --body README.md
+aws --endpoint-url $endpoint s3api get-object --bucket demo-bucket --key readme --range bytes=0-63 first64.bin
+```
+
+Сервер принимает single-part PUT с известной длиной до 16 МиБ. Список операций, ограничения метаданных и настройки клиентов приведены в [профиле S3](docs/S3.md).
+
+## Перенос данных
+
+После остановки сервера экспортируйте достижимые поколения и восстановите их в новый каталог. Обе команды требуют свободного имени каталога назначения. Затем можно запустить сервер с `--data-dir ./strata-restored`.
+
+```sh
+cargo run --locked --release -p strata-store --bin strata-admin -- export ./strata-data ./strata-snapshot
+cargo run --locked --release -p strata-store --bin strata-admin -- restore ./strata-snapshot ./strata-restored
+```
+
+## Проверка сжатия отдельного файла
 
 Нужны стабильный Rust с Cargo и C-компилятор для zstd. Из корня репозитория запустите:
 

@@ -1,0 +1,220 @@
+mod gateway;
+
+use std::convert::Infallible;
+use std::env;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hyper::body::{Body as _, Incoming};
+use hyper::header::{AUTHORIZATION, TRANSFER_ENCODING};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use s3s::auth::SimpleAuth;
+use s3s::header::X_AMZ_CONTENT_SHA256;
+use s3s::service::S3Service;
+use s3s::{Body, HttpResponse, S3Error, S3ErrorCode, S3Result, s3_error};
+use strata_store::Store;
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
+
+const USAGE: &str = "Usage: strata-server --data-dir DIR --listen 127.0.0.1:PORT";
+const MAX_CONNECTIONS: usize = 16;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Shared with the storage job, so a disconnect cannot free its slot early.
+#[derive(Clone)]
+struct ConnectionSlot(Arc<OwnedSemaphorePermit>);
+
+struct Args {
+    data_dir: PathBuf,
+    listen: SocketAddr,
+}
+
+impl Args {
+    fn parse() -> Result<Option<Self>, &'static str> {
+        let mut args = env::args_os().skip(1);
+        let mut data_dir = None;
+        let mut listen = None;
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--help" | "-h") => return Ok(None),
+                Some("--data-dir") if data_dir.is_none() => {
+                    data_dir = Some(PathBuf::from(args.next().ok_or(USAGE)?));
+                }
+                Some("--listen") if listen.is_none() => {
+                    let address = args.next().ok_or(USAGE)?;
+                    listen = address
+                        .to_str()
+                        .and_then(|value| value.parse::<SocketAddr>().ok());
+                    if !listen.is_some_and(|address| address.ip().is_loopback()) {
+                        return Err(
+                            "--listen must be a loopback socket address (127.0.0.1:PORT or [::1]:PORT)",
+                        );
+                    }
+                }
+                _ => return Err(USAGE),
+            }
+        }
+        let data_dir = data_dir
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or(USAGE)?;
+        Ok(Some(Self {
+            data_dir,
+            listen: listen.ok_or(USAGE)?,
+        }))
+    }
+}
+
+fn credential(name: &'static str) -> Result<String, String> {
+    env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| format!("{name} must be set and nonempty"))
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(args) = Args::parse()? else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    let auth = SimpleAuth::from_single(
+        credential("AWS_ACCESS_KEY_ID")?,
+        credential("AWS_SECRET_ACCESS_KEY")?,
+    );
+    let store = tokio::task::spawn_blocking(move || Store::open(&args.data_dir)).await??;
+    let listener = TcpListener::bind(args.listen).await?;
+    let service = gateway::service(store, auth);
+    eprintln!("Strata S3 listening on {}", listener.local_addr()?);
+    serve(listener, service).await?;
+    Ok(())
+}
+
+async fn serve(listener: TcpListener, service: S3Service) -> io::Result<()> {
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let permit = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(io::Error::other)?;
+        let slot = ConnectionSlot(Arc::new(permit));
+        let (socket, _) = listener.accept().await?;
+        let service = service.clone();
+        tokio::spawn(async move {
+            let handler = service_fn(|mut request: Request<Incoming>| {
+                request.extensions_mut().insert(slot.clone());
+                handle(service.clone(), request)
+            });
+            let mut http = http1::Builder::new();
+            http.keep_alive(false)
+                .max_buf_size(16 * 1024)
+                .max_headers(64)
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT);
+            let _ = timeout(
+                CONNECTION_TIMEOUT,
+                http.serve_connection(TokioIo::new(socket), handler),
+            )
+            .await;
+        });
+    }
+}
+
+fn check_transport(request: &Request<Incoming>) -> S3Result<()> {
+    let authorization = request.headers().get_all(AUTHORIZATION);
+    let mut values = authorization.iter();
+    if !values
+        .next()
+        .is_some_and(|value| value.as_bytes().starts_with(b"AWS4-HMAC-SHA256 "))
+        || values.next().is_some()
+    {
+        return Err(S3ErrorCode::AccessDenied.into());
+    }
+    // Omit form authentication and transfer codings before s3s can read either.
+    if !matches!(
+        *request.method(),
+        Method::PUT | Method::GET | Method::HEAD | Method::DELETE
+    ) || request.headers().contains_key(TRANSFER_ENCODING)
+    {
+        return Err(S3ErrorCode::NotImplemented.into());
+    }
+    if request
+        .body()
+        .size_hint()
+        .exact()
+        .is_none_or(|size| size > gateway::MAX_REQUEST_BYTES as u64)
+    {
+        return Err(S3ErrorCode::EntityTooLarge.into());
+    }
+    let digest = request
+        .headers()
+        .get(&X_AMZ_CONTENT_SHA256)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| s3_error!(InvalidRequest, "Missing or invalid x-amz-content-sha256"))?;
+    if digest.starts_with("STREAMING-") || digest == "UNSIGNED-PAYLOAD" {
+        return Err(s3_error!(
+            NotImplemented,
+            "A signed SHA-256 payload digest is required"
+        ));
+    }
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(s3_error!(
+            InvalidRequest,
+            "Invalid x-amz-content-sha256 digest"
+        ));
+    }
+    Ok(())
+}
+
+async fn handle(
+    service: S3Service,
+    request: Request<Incoming>,
+) -> Result<HttpResponse, Infallible> {
+    let head = request.method() == Method::HEAD;
+    let result = match check_transport(&request) {
+        Ok(()) => service
+            .call(request.map(Body::from))
+            .await
+            .map_err(|error| {
+                error
+                    .into_std_error()
+                    .downcast::<S3Error>()
+                    .map_or_else(|_| S3ErrorCode::InternalError.into(), |error| *error)
+            }),
+        Err(error) => Err(error),
+    };
+    Ok(result.unwrap_or_else(|error| {
+        let mut response = error.to_http_response().unwrap_or_else(|_| {
+            let mut response = HttpResponse::new(Body::empty());
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            response
+        });
+        if head {
+            *response.body_mut() = Body::empty();
+        }
+        response
+    }))
+}

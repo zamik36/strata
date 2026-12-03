@@ -5,4 +5,5 @@ edition = "2024"
 
 [dependencies]
 blake3 = "1"
+getrandom = { version = "0.4", features = ["std"] }
 strata-frame = { path = "../.." }
