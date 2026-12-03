@@ -21,6 +21,7 @@ $env:AWS_DEFAULT_REGION = 'us-east-1'
 $endpoint = 'http://127.0.0.1:3900'
 aws --endpoint-url $endpoint s3api create-bucket --bucket demo-bucket
 aws --endpoint-url $endpoint s3api put-object --bucket demo-bucket --key readme --body README.md
+aws --endpoint-url $endpoint s3 ls s3://demo-bucket/
 aws --endpoint-url $endpoint s3api get-object --bucket demo-bucket --key readme --range bytes=0-63 first64.bin
 ```
 
@@ -34,6 +35,8 @@ aws --endpoint-url $endpoint s3api get-object --bucket demo-bucket --key readme 
 cargo run --locked --release -p strata-store --bin strata-admin -- export ./strata-data ./strata-snapshot
 cargo run --locked --release -p strata-store --bin strata-admin -- restore ./strata-snapshot ./strata-restored
 ```
+
+Для очистки остановленного хранилища команда `strata-admin gc ./strata-data` проверяет каталог и выводит число и размер кандидатов. Параметр `--apply` удаляет проверенные недостижимые поколения.
 
 ## Проверка сжатия отдельного файла
 

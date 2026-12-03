@@ -6,9 +6,12 @@ rust-version = "1.96"
 
 [dependencies]
 async-trait = "0.1"
+base64-simd = "0.8"
+blake3 = "1"
 futures-util = { version = "0.3", default-features = false }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+percent-encoding = "2"
 s3s = "=0.17.0"
 strata-store = { path = "../store" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

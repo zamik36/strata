@@ -6,25 +6,33 @@ use std::ops::Range as ByteRange;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64_simd::URL_SAFE_NO_PAD;
 use futures_util::{StreamExt, stream};
 use hyper::body::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_RANGE};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use s3s::access::{S3Access, S3AccessContext};
-use s3s::auth::SimpleAuth;
+use s3s::auth::{Credentials, SimpleAuth};
 use s3s::checksum::ChecksumHasher;
 use s3s::config::{S3Config, StaticConfigProvider};
 use s3s::crypto::{Checksum, Md5};
 use s3s::dto::{
-    CreateBucketInput, CreateBucketOutput, DeleteObjectInput, DeleteObjectOutput, ETag,
-    GetObjectInput, GetObjectOutput, HeadBucketInput, HeadBucketOutput, HeadObjectInput,
-    HeadObjectOutput, PutObjectInput, PutObjectOutput, Range, StreamingBlob,
+    Bucket, CommonPrefix, CreateBucketInput, CreateBucketOutput, DeleteObjectInput,
+    DeleteObjectOutput, ETag, EncodingType, GetObjectInput, GetObjectOutput, HeadBucketInput,
+    HeadBucketOutput, HeadObjectInput, HeadObjectOutput, ListBucketsInput, ListBucketsOutput,
+    ListObjectsV2Input, ListObjectsV2Output, Object, ObjectStorageClass, Owner, PutObjectInput,
+    PutObjectOutput, Range, StreamingBlob,
 };
 use s3s::header::X_AMZ_CONTENT_SHA256;
+use s3s::path::check_bucket_name;
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::stream::upload_stream::UploadStreamError;
 use s3s::{
     BodySizeLimitExceeded, S3, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, StdError,
     s3_error,
+};
+use strata_store::listing::{
+    ListEntry, ListObjects, MAX_BUCKETS_PER_LIST, MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
 };
 use strata_store::{Error as StoreError, ObjectReader, Store};
 
@@ -63,12 +71,13 @@ impl S3Access for LocalProfile {
         let operation_headers: &[&str] = match operation {
             "PutObject" => &["content-type", "content-md5"],
             "GetObject" | "HeadObject" => &["range"],
-            "CreateBucket" | "HeadBucket" | "DeleteObject" => &[],
+            "CreateBucket" | "HeadBucket" | "DeleteObject" | "ListBuckets" | "ListObjectsV2" => &[],
             _ => return Err(S3ErrorCode::NotImplemented.into()),
         };
-        if let Some(query) = cx.uri().query().filter(|query| !query.is_empty())
-            && query.strip_prefix("x-id=") != Some(operation)
-        {
+        let query = cx.uri().query().unwrap_or_default();
+        if operation == "ListObjectsV2" {
+            check_list_objects_query(query)?;
+        } else if !query.is_empty() && query.strip_prefix("x-id=") != Some(operation) {
             return Err(s3_error!(NotImplemented, "Unsupported query parameters"));
         }
 
@@ -133,6 +142,43 @@ impl S3Access for LocalProfile {
     }
 }
 
+fn check_list_objects_query(query: &str) -> S3Result<()> {
+    percent_decode_str(query)
+        .decode_utf8()
+        .map_err(|_| s3_error!(InvalidArgument, "Invalid UTF-8 in list query"))?;
+    let mut seen = [false; 8];
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = percent_decode_str(name)
+            .decode_utf8()
+            .map_err(|_| s3_error!(InvalidArgument, "Invalid UTF-8 in list query"))?;
+        let index = match name.as_ref() {
+            "list-type" if percent_decode_str(value).eq(b"2".iter().copied()) => 0,
+            "x-id" if percent_decode_str(value).eq(b"ListObjectsV2".iter().copied()) => 1,
+            "continuation-token" => 2,
+            "delimiter" => 3,
+            "encoding-type" => 4,
+            "max-keys" => 5,
+            "prefix" => 6,
+            "start-after" => 7,
+            _ => return Err(s3_error!(NotImplemented, "Unsupported query parameters")),
+        };
+        if std::mem::replace(&mut seen[index], true) {
+            return Err(s3_error!(
+                InvalidArgument,
+                "Duplicate query parameter: {name}"
+            ));
+        }
+    }
+    if !seen[0] {
+        return Err(s3_error!(
+            InvalidArgument,
+            "ListObjectsV2 requires list-type=2"
+        ));
+    }
+    Ok(())
+}
+
 struct Gateway(Arc<Store>);
 
 #[async_trait]
@@ -168,6 +214,61 @@ impl S3 for Gateway {
             bucket_region: Some(REGION.to_owned()),
             ..Default::default()
         }))
+    }
+
+    async fn list_buckets(
+        &self,
+        request: S3Request<ListBucketsInput>,
+    ) -> S3Result<S3Response<ListBucketsOutput>> {
+        let (store, slot) = self.storage(&request)?;
+        let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
+        blocking(slot, move || {
+            let names = store.list_buckets().map_err(store_error)?.ok_or_else(|| {
+                s3_error!(
+                    TooManyBuckets,
+                    "ListBuckets supports up to {MAX_BUCKETS_PER_LIST} buckets"
+                )
+            })?;
+            let buckets = names
+                .into_iter()
+                .map(|name| {
+                    if !check_bucket_name(&name) {
+                        return Err(s3_error!(InternalError, "Invalid bucket name in catalog"));
+                    }
+                    Ok(Bucket {
+                        name: Some(name),
+                        bucket_region: Some(REGION.to_owned()),
+                        // The current catalog does not record bucket creation time.
+                        ..Default::default()
+                    })
+                })
+                .collect::<S3Result<_>>()?;
+            Ok(S3Response::new(ListBucketsOutput {
+                buckets: Some(buckets),
+                owner: Some(Owner {
+                    id: Some(
+                        blake3::hash(credentials.access_key.as_bytes())
+                            .to_hex()
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        })
+        .await
+    }
+
+    async fn list_objects_v2(
+        &self,
+        request: S3Request<ListObjectsV2Input>,
+    ) -> S3Result<S3Response<ListObjectsV2Output>> {
+        let (store, slot) = self.storage(&request)?;
+        let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
+        blocking(slot, move || {
+            list_objects_output(&store, request.input, &credentials).map(S3Response::new)
+        })
+        .await
     }
 
     async fn put_object(
@@ -277,6 +378,203 @@ impl S3 for Gateway {
         .await?;
         Ok(S3Response::new(DeleteObjectOutput::default()))
     }
+}
+
+fn list_objects_output(
+    store: &Store,
+    input: ListObjectsV2Input,
+    credentials: &Credentials,
+) -> S3Result<ListObjectsV2Output> {
+    let prefix = input.prefix.as_deref().unwrap_or_default();
+    let start_after = input.start_after.as_deref();
+    if prefix.len() > MAX_KEY_BYTES || start_after.is_some_and(|key| key.len() > MAX_KEY_BYTES) {
+        return Err(s3_error!(
+            InvalidArgument,
+            "List prefix and start-after are limited to {MAX_KEY_BYTES} bytes"
+        ));
+    }
+    let group_by_slash = match input.delimiter.as_deref() {
+        None => false,
+        Some("/") => true,
+        _ => {
+            return Err(s3_error!(
+                NotImplemented,
+                "Only the slash delimiter is supported"
+            ));
+        }
+    };
+    let url_encoded = match input.encoding_type.as_ref().map(EncodingType::as_str) {
+        None => false,
+        Some(EncodingType::URL) => true,
+        _ => {
+            return Err(s3_error!(
+                NotImplemented,
+                "Only encoding-type=url is supported"
+            ));
+        }
+    };
+    let max_keys = input.max_keys.unwrap_or(MAX_OBJECTS_PER_PAGE as i32);
+    let limit = usize::try_from(max_keys)
+        .ok()
+        .filter(|&limit| limit <= MAX_OBJECTS_PER_PAGE)
+        .ok_or_else(|| {
+            s3_error!(
+                InvalidArgument,
+                "max-keys must be between 0 and {MAX_OBJECTS_PER_PAGE}"
+            )
+        })?;
+
+    let token_scope = list_token_scope(credentials, &input, max_keys);
+    let after = input
+        .continuation_token
+        .as_deref()
+        .map(|token| {
+            decode_list_token(token, &token_scope).ok_or_else(|| {
+                s3_error!(
+                    InvalidArgument,
+                    "Invalid continuation token for this listing"
+                )
+            })
+        })
+        .transpose()?;
+    let encoded_prefix = list_text(prefix, url_encoded)?;
+    let encoded_start_after = start_after
+        .map(|key| list_text(key, url_encoded))
+        .transpose()?;
+    let page = store
+        .list_objects(
+            &input.bucket,
+            ListObjects {
+                prefix,
+                group_by_slash,
+                start_after,
+                after: after.as_deref(),
+                limit,
+            },
+        )
+        .map_err(store_error)?;
+    let key_count = page.entries.len() as i32;
+    let mut contents = Vec::new();
+    let mut common_prefixes = Vec::new();
+    for entry in page.entries {
+        match entry {
+            ListEntry::Object(object) => contents.push(Object {
+                key: Some(list_text(&object.key, url_encoded)?),
+                size: Some(object.len as i64),
+                e_tag: Some(ETag::Strong(object.etag)),
+                last_modified: Some(object.last_modified.into()),
+                storage_class: Some(ObjectStorageClass::from_static(
+                    ObjectStorageClass::STANDARD,
+                )),
+                ..Default::default()
+            }),
+            ListEntry::CommonPrefix(prefix) => common_prefixes.push(CommonPrefix {
+                prefix: Some(list_text(&prefix, url_encoded)?),
+            }),
+        }
+    }
+    Ok(ListObjectsV2Output {
+        name: Some(input.bucket),
+        prefix: Some(encoded_prefix),
+        start_after: encoded_start_after,
+        delimiter: input
+            .delimiter
+            .as_deref()
+            .map(|value| list_text(value, url_encoded))
+            .transpose()?,
+        encoding_type: input.encoding_type,
+        max_keys: Some(max_keys),
+        key_count: Some(key_count),
+        is_truncated: Some(page.next_after.is_some()),
+        continuation_token: input.continuation_token,
+        next_continuation_token: page
+            .next_after
+            .map(|key| encode_list_token(&key, &token_scope)),
+        contents: Some(contents),
+        common_prefixes: Some(common_prefixes),
+        ..Default::default()
+    })
+}
+
+fn list_text(value: &str, url_encoded: bool) -> S3Result<String> {
+    const ENCODE: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    if url_encoded {
+        return Ok(utf8_percent_encode(value, ENCODE).to_string());
+    }
+    // XML 1.0 cannot represent all S3 keys. The serializer also emits a
+    // literal CR, which XML readers normalize. Require URL encoding for those.
+    if value.chars().any(|ch| !matches!(ch, '\t' | '\n' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')) {
+        return Err(s3_error!(InvalidArgument, "Use encoding-type=url for these keys"));
+    }
+    Ok(value.to_owned())
+}
+
+const LIST_TOKEN_VERSION: u8 = 1;
+const MAX_LIST_TOKEN_LEN: usize = ((1 + MAX_KEY_BYTES + blake3::OUT_LEN) * 4).div_ceil(3);
+
+fn list_token_scope(
+    credentials: &Credentials,
+    input: &ListObjectsV2Input,
+    max_keys: i32,
+) -> blake3::Hasher {
+    let key = blake3::derive_key(
+        "Strata S3 ListObjectsV2 continuation token v1",
+        credentials.secret_key.expose().as_bytes(),
+    );
+    let mut scope = blake3::Hasher::new_keyed(&key);
+    for field in [
+        credentials.access_key.as_bytes(),
+        input.bucket.as_bytes(),
+        input.prefix.as_deref().unwrap_or_default().as_bytes(),
+        input.delimiter.as_deref().unwrap_or_default().as_bytes(),
+        input
+            .encoding_type
+            .as_ref()
+            .map(EncodingType::as_str)
+            .unwrap_or_default()
+            .as_bytes(),
+        input.start_after.as_deref().unwrap_or_default().as_bytes(),
+    ] {
+        scope.update(&(field.len() as u64).to_le_bytes());
+        scope.update(field);
+    }
+    scope.update(&[u8::from(input.start_after.is_some())]);
+    scope.update(&max_keys.to_le_bytes());
+    scope
+}
+
+// Wire format before unpadded Base64URL: version, last emitted name (UTF-8),
+// and the keyed BLAKE3 tag over the request scope, version and name.
+fn encode_list_token(name: &str, scope: &blake3::Hasher) -> String {
+    let mut payload = Vec::with_capacity(1 + name.len() + blake3::OUT_LEN);
+    payload.push(LIST_TOKEN_VERSION);
+    payload.extend_from_slice(name.as_bytes());
+    let mut mac = scope.clone();
+    mac.update(&payload);
+    payload.extend_from_slice(mac.finalize().as_bytes());
+    URL_SAFE_NO_PAD.encode_to_string(payload)
+}
+
+fn decode_list_token(token: &str, scope: &blake3::Hasher) -> Option<String> {
+    if token.len() > MAX_LIST_TOKEN_LEN {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode_to_vec(token).ok()?;
+    let (payload, tag) = bytes.split_at_checked(bytes.len().checked_sub(blake3::OUT_LEN)?)?;
+    let (&version, name) = payload.split_first()?;
+    if version != LIST_TOKEN_VERSION || name.len() > MAX_KEY_BYTES {
+        return None;
+    }
+    let mut mac = scope.clone();
+    mac.update(payload);
+    if mac.finalize() != blake3::Hash::from_bytes(tag.try_into().ok()?) {
+        return None;
+    }
+    std::str::from_utf8(name).ok().map(str::to_owned)
 }
 
 impl Gateway {

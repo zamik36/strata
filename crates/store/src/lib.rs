@@ -43,6 +43,7 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, params};
 use strata_generation::{Generation, write_sealed_generation};
 
+pub mod listing;
 pub mod maintenance;
 mod space;
 
@@ -150,6 +151,7 @@ pub struct Store {
     catalog: Mutex<Connection>,
     generations: PathBuf,
     space: space::SpaceBudget,
+    legacy_verify: Mutex<()>,
     // Drop the SQLite connection before releasing the process lock.
     _writer_lock: File,
 }
@@ -174,12 +176,14 @@ impl Store {
 
         let generations = root.join(GENERATIONS_DIR);
         let catalog = open_catalog(&root.join(CATALOG_FILE), &generations)?;
+        remove_interrupted_uploads(&generations)?;
         sync_dir(&root)?;
 
         Ok(Self {
             catalog: Mutex::new(catalog),
             generations,
             space: space::SpaceBudget::new(),
+            legacy_verify: Mutex::new(()),
             _writer_lock: writer_lock,
         })
     }
@@ -213,18 +217,25 @@ impl Store {
         self.head_bucket(bucket)?;
 
         let mut file = self.space.with_metadata(&self.generations, || {
-            tempfile::Builder::new().prefix(".put-").tempfile_in(&self.generations)
+            tempfile::Builder::new()
+                .prefix(".put-")
+                .rand_bytes(6)
+                .tempfile_in(&self.generations)
         })?;
         let mut input = HashingReader {
             input,
             context: md5::Context::new(),
         };
-        let (len, id) = write_sealed_generation(&mut input, self.space.writer(&self.generations, file.as_file_mut()))?;
+        let (len, id) = write_sealed_generation(
+            &mut input,
+            self.space.writer(&self.generations, file.as_file_mut()),
+        )?;
         let etag = input.context.finalize();
         storage_boundary!("put.file_sync");
         file.as_file().sync_all()?;
         drop(self.space.with_metadata(&self.generations, || {
-            file.persist_noclobber(self.generation_path(id)).map_err(|error| error.error)
+            file.persist_noclobber(self.generation_path(id))
+                .map_err(|error| error.error)
         })?);
         storage_boundary!("put.dir_sync");
         sync_dir(&self.generations)?;
@@ -292,15 +303,27 @@ impl Store {
         }
         match generation.id() {
             Some(actual) if actual != id => {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "generation ID differs from catalog").into());
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "generation ID differs from catalog",
+                )
+                .into());
             }
             None => {
                 // Legacy v1 lacks an ordered frame commitment. Verify the whole
                 // plaintext against its catalog ETag before returning any range.
+                let _verify_slot = self
+                    .legacy_verify
+                    .lock()
+                    .map_err(|_| io::Error::other("legacy verification mutex is poisoned"))?;
                 let mut digest = md5::Context::new();
                 generation.copy_range(0..len, &mut digest)?;
                 if digest.finalize().0 != etag {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "legacy generation ETag differs from catalog").into());
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "legacy generation ETag differs from catalog",
+                    )
+                    .into());
                 }
             }
             Some(_) => {}
@@ -337,6 +360,30 @@ impl Store {
         self.generations
             .join(format!("{:032x}.gen", u128::from_be_bytes(id)))
     }
+}
+
+fn is_put_temp(name: &str) -> bool {
+    name.strip_prefix(".put-").is_some_and(|suffix| {
+        suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+// Called only after validating the catalog and taking its exclusive writer lock.
+// Catalog references always use hexadecimal generation IDs with a .gen suffix.
+fn remove_interrupted_uploads(dir: &Path) -> io::Result<()> {
+    maintenance::require_dir(dir)?;
+    let mut removed = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_put_temp) && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+            removed = true;
+        }
+    }
+    if removed {
+        sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 fn open_catalog(path: &Path, generations: &Path) -> Result<Connection, Error> {

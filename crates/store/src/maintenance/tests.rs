@@ -128,6 +128,85 @@ fn export_requires_completed_wal_checkpoint() {
     assert!(!skipped.exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires STRATA_TEST_TMPFS pointing to a dedicated 8 MiB Linux tmpfs"]
+fn export_preserves_source_reserve_on_tmpfs() {
+    use std::os::unix::fs::MetadataExt;
+
+    const MIB: u64 = 1024 * 1024;
+    let mount = std::env::var_os("STRATA_TEST_TMPFS").expect("set STRATA_TEST_TMPFS");
+    let mount = Path::new(&mount);
+    assert_eq!(rustix::fs::statfs(mount).unwrap().f_type, 0x0102_1994);
+    let stats = rustix::fs::statvfs(mount).unwrap();
+    assert_eq!(stats.f_blocks * stats.f_frsize, 8 * MIB);
+    let available = || {
+        let stats = rustix::fs::statvfs(mount).unwrap();
+        stats.f_bavail * stats.f_frsize
+    };
+    let fill_to = |remaining| {
+        let file = tempfile::tempfile_in(mount).unwrap();
+        rustix::fs::fallocate(
+            &file,
+            rustix::fs::FallocateFlags::KEEP_SIZE,
+            0,
+            available().checked_sub(remaining).unwrap(),
+        )
+        .unwrap();
+        file
+    };
+
+    let dir = tempfile::tempdir_in(mount).unwrap();
+    let source = dir.path().join("source");
+    let dest_parent = dir.path().join("destination");
+    fs::create_dir(&dest_parent).unwrap();
+    let dest = dest_parent.join("snapshot");
+    let mut payload = vec![0; 512 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut payload);
+    let store = Store::open(&source).unwrap();
+    store.create_bucket("bucket").unwrap();
+    store.put("bucket", "key", &payload[..], None).unwrap();
+    drop(store);
+
+    // The copy fits in the free space, but would spend part of the reserve.
+    let _filler = fill_to(MIB + 256 * 1024);
+    let error = export(&source, &dest).unwrap_err();
+    assert!(
+        matches!(error, Error::Io(ref error) if error.kind() == io::ErrorKind::StorageFull),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(&dest_parent).unwrap().count(), 0);
+    assert!(available() >= MIB);
+
+    // With less than the reserve left on the source, only the checkpoint uses
+    // that filesystem. The copy and its publication use the other filesystem.
+    let _extra_filler = fill_to(128 * 1024);
+    let external = tempfile::tempdir().unwrap();
+    assert_ne!(
+        fs::metadata(&source).unwrap().dev(),
+        fs::metadata(external.path()).unwrap().dev()
+    );
+    let snapshot = external.path().join("snapshot");
+    export(&source, &snapshot).unwrap();
+    let restored = external.path().join("restored");
+    restore(&snapshot, &restored).unwrap();
+
+    for root in [&source, &restored] {
+        let store = Store::open(root).unwrap();
+        let mut bytes = Vec::new();
+        store
+            .get("bucket", "key")
+            .unwrap()
+            .copy_range(0..payload.len() as u64, &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, payload);
+    }
+    let store = Store::open(&source).unwrap();
+    store.delete("bucket", "key").unwrap();
+    assert!(fs::metadata(source.join(WAL)).unwrap().len() > 0);
+    assert!(matches!(store.get("bucket", "key"), Err(Error::NoSuchKey)));
+}
+
 #[test]
 fn restore_checks_manifest_contents_and_snapshot_inventory() {
     for (offset, expected) in [
@@ -309,15 +388,16 @@ fn publication_cannot_replace_destination_created_during_staging() {
     fs::create_dir(&source).unwrap();
     let source = checked_root(&source).unwrap();
     let dest = dir.path().join("destination");
-    let (stage, _) = prepare_destination(&source, &dest).unwrap();
+    let dest = resolve_destination(&source, &dest).unwrap();
+    let stage = stage_destination(&dest, None).unwrap();
     fs::create_dir(stage.path().join(GENERATIONS_DIR)).unwrap();
     fs::write(stage.path().join(CATALOG_FILE), b"new catalog").unwrap();
     fs::create_dir(&dest).unwrap();
-    assert!(publish(stage, &dest).is_err());
+    assert!(publish(stage, &dest, None).is_err());
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
 
     let nested = source.join("nested");
-    assert!(prepare_destination(&source, &nested).is_err());
+    assert!(resolve_destination(&source, &nested).is_err());
     assert!(!nested.exists());
 }
 

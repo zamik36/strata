@@ -1271,9 +1271,12 @@ name = "strata-server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64-simd",
+ "blake3",
  "futures-util",
  "hyper",
  "hyper-util",
+ "percent-encoding",
  "s3s",
  "strata-store",
  "tokio",

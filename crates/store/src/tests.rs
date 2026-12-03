@@ -373,7 +373,23 @@ fn process_lock_and_wal_recovery_after_unclean_exit() {
     run_child("locked");
     drop(store);
     run_child("partial");
+    let generations = dir.path().join(GENERATIONS_DIR);
+    let count_temps = || {
+        fs::read_dir(&generations)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_str().is_some_and(is_put_temp))
+            .count()
+    };
+    assert_eq!(count_temps(), 1);
+    let unrelated = generations.join(".put-not-an-upload");
+    fs::write(&unrelated, b"keep").unwrap();
     let store = Store::open(dir.path()).unwrap();
+    assert_eq!(count_temps(), 0);
+    assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+    store
+        .put("b", "retry", &b"after restart"[..], None)
+        .unwrap();
     assert_eq!(body(store.get("b", "delete").unwrap()), b"old");
     drop(store);
     run_child("commit");
@@ -400,7 +416,10 @@ fn writer_child() {
             } else {
                 store.delete("b", "k")
             };
-            assert!(matches!(result, Err(Error::Io(_))), "barrier missed: {result:?}");
+            assert!(
+                matches!(result, Err(Error::Io(_))),
+                "barrier missed: {result:?}"
+            );
         }
         "locked" => assert!(matches!(Store::open(root), Err(Error::AlreadyOpen))),
         "partial" => {
@@ -438,6 +457,21 @@ pub(super) fn at_boundary(point: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn startup_cleanup_rejects_a_linked_generation_directory() {
+    let dir = tempdir().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    let generations = dir.path().join(GENERATIONS_DIR);
+    let outside = tempdir().unwrap();
+    let sentinel = outside.path().join(".put-Ab12Cd");
+    fs::write(&sentinel, b"preserve").unwrap();
+    fs::remove_dir(&generations).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &generations).unwrap();
+    assert!(Store::open(dir.path()).is_err());
+    assert_eq!(fs::read(sentinel).unwrap(), b"preserve");
+}
+
 #[test]
 fn sqlite_full_does_not_publish_a_partial_catalog_entry() {
     let dir = tempdir().unwrap();
@@ -445,14 +479,21 @@ fn sqlite_full_does_not_publish_a_partial_catalog_entry() {
     store.create_bucket("b").unwrap();
     store.put("b", "keep", &b"old"[..], None).unwrap();
     let catalog = store.catalog().unwrap();
-    let pages: i64 = catalog.pragma_query_value(None, "page_count", |row| row.get(0)).unwrap();
-    catalog.pragma_update(None, "max_page_count", pages).unwrap();
+    let pages: i64 = catalog
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .unwrap();
+    catalog
+        .pragma_update(None, "max_page_count", pages)
+        .unwrap();
     drop(catalog);
 
     // Force the SQLite pager to allocate more pages at publication.
     let key = "k".repeat(256 * 1024);
     let result = store.put("b", &key, &b"complete bytes"[..], None);
-    assert!(matches!(result, Err(Error::Sqlite(ref error)) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)), "{result:?}");
+    assert!(
+        matches!(result, Err(Error::Sqlite(ref error)) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)),
+        "{result:?}"
+    );
     drop(store);
     let store = Store::open(dir.path()).unwrap();
     assert!(matches!(store.get("b", &key), Err(Error::NoSuchKey)));
@@ -476,10 +517,18 @@ fn tiny_volume_failed_overwrite_leaves_room_for_delete() {
     assert!(matches!(store.put("b", "k", &noise[..], None),
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::StorageFull));
     assert_eq!(body(store.get("b", "k").unwrap()), b"old");
-    assert_eq!(fs::read_dir(dir.path().join(GENERATIONS_DIR)).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_dir(dir.path().join(GENERATIONS_DIR))
+            .unwrap()
+            .count(),
+        1
+    );
     store.delete("b", "k").unwrap();
     drop(store);
-    assert!(matches!(Store::open(dir.path()).unwrap().get("b", "k"), Err(Error::NoSuchKey)));
+    assert!(matches!(
+        Store::open(dir.path()).unwrap().get("b", "k"),
+        Err(Error::NoSuchKey)
+    ));
 }
 
 #[test]
@@ -490,16 +539,22 @@ fn get_checks_generation_identity_and_legacy_content() {
     store.put("b", "one", &b"abc"[..], None).unwrap();
     store.put("b", "two", &b"xyz"[..], None).unwrap();
     let path_for = |key: &str| {
-        let id = store.catalog().unwrap().query_row(
-            "SELECT generation FROM objects WHERE bucket=?1 AND key=?2",
-            params![b"b".as_slice(), key.as_bytes()],
-            |r| r.get::<_, GenerationId>(0),
-        ).unwrap();
+        let id = store
+            .catalog()
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM objects WHERE bucket=?1 AND key=?2",
+                params![b"b".as_slice(), key.as_bytes()],
+                |r| r.get::<_, GenerationId>(0),
+            )
+            .unwrap();
         store.generation_path(id)
     };
     let path = path_for("one");
     fs::copy(path_for("two"), &path).unwrap();
-    assert!(matches!(store.get("b", "one"), Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
+    assert!(
+        matches!(store.get("b", "one"), Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+    );
 
     // Independent v1 wire fixture, including a valid raw frame and index.
     let legacy = |data: &[u8; 3]| {
@@ -517,7 +572,9 @@ fn get_checks_generation_identity_and_legacy_content() {
     fs::write(&path, legacy(b"abc")).unwrap();
     assert_eq!(body(store.get("b", "one").unwrap()), b"abc");
     fs::write(&path, legacy(b"xyz")).unwrap();
-    assert!(matches!(store.get("b", "one"), Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
+    assert!(
+        matches!(store.get("b", "one"), Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+    );
 }
 
 #[test]
@@ -543,7 +600,11 @@ fn interrupted_mutations_recover_at_commit_boundaries() {
             .env("STRATA_STORE_TEST_ACTION", action)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(if action == "exit" { 42 } else { 0 }), "{point}: {output:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(if action == "exit" { 42 } else { 0 }),
+            "{point}: {output:?}"
+        );
         let store = Store::open(dir.path()).unwrap();
         match expected {
             Some(bytes) => assert_eq!(&body(store.get("b", "k").unwrap()), bytes, "{point}"),

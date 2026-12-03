@@ -37,7 +37,7 @@ use tempfile::TempDir;
 
 use crate::{
     APPLICATION_ID, CATALOG_FILE, Error, GENERATIONS_DIR, GenerationId, LOCK_FILE, SCHEMA_VERSION,
-    sync_dir,
+    space::SpaceBudget, sync_dir,
 };
 
 mod gc;
@@ -51,39 +51,57 @@ const JOURNAL: &str = "catalog.sqlite3-journal";
 
 /// Exports a closed store to a new snapshot directory, with the source writer
 /// lock held until publication. SQLite checkpoints the source catalog in place.
+///
+/// Staging uses the free-space reserve of the destination filesystem. On Linux
+/// this accounts for blocks and available inodes. On Windows it uses the
+/// destination volume's available bytes and allocation granularity. A separate
+/// destination volume can accept the export even when the source has reached
+/// its reserve, provided the source checkpoint succeeds.
 pub fn export(source: &Path, new_dest: &Path) -> Result<(), Error> {
     let source = checked_root(source)?;
     let _lock = lock_existing_store(&source)?;
 
     let input_generations = source.join(GENERATIONS_DIR);
     require_dir(&input_generations)?;
-    let (stage, dest) = prepare_destination(&source, new_dest)?;
+    let dest = resolve_destination(&source, new_dest)?;
     checkpoint(&source)?;
 
-    let catalog_path = stage.path().join(CATALOG_FILE);
-    let catalog_digest = copy_file(open_file(&source.join(CATALOG_FILE))?, &catalog_path, None)?;
-    let mut manifest = BufWriter::new(File::create_new(stage.path().join(MANIFEST))?);
-    manifest.write_all(&MAGIC)?;
-    catalog_digest.write(&mut manifest)?;
+    let budget = SpaceBudget::new();
+    let stage = stage_destination(&dest, Some(&budget))?;
+    let root = stage.path();
+    let catalog_path = root.join(CATALOG_FILE);
+    let catalog_digest = copy_file(
+        open_file(&source.join(CATALOG_FILE))?,
+        &catalog_path,
+        None,
+        Some(&budget),
+    )?;
+    write_staged_file(&root.join(MANIFEST), Some(&budget), |file| {
+        let mut manifest = BufWriter::new(file);
+        manifest.write_all(&MAGIC)?;
+        catalog_digest.write(&mut manifest)?;
 
-    let output_generations = stage.path().join(GENERATIONS_DIR);
-    fs::create_dir(&output_generations)?;
-    visit_catalog(&catalog_path, |object| {
-        let name = object.file_name();
-        let digest = copy_generation(
-            &object,
-            &input_generations.join(&name),
-            &output_generations.join(&name),
-            None,
-        )?;
-        manifest.write_all(&object.id)?;
-        digest.write(&mut manifest)?;
+        let output_generations = root.join(GENERATIONS_DIR);
+        budget.with_metadata(root, || fs::create_dir(&output_generations))?;
+        // SQLite can create WAL/SHM sidecars while reading the staging catalog.
+        budget.with_metadata(root, || Ok(()))?;
+        visit_catalog(&catalog_path, |object| {
+            let name = object.file_name();
+            let digest = copy_generation(
+                &object,
+                &input_generations.join(&name),
+                &output_generations.join(&name),
+                None,
+                Some(&budget),
+            )?;
+            manifest.write_all(&object.id)?;
+            digest.write(&mut manifest)?;
+            Ok(())
+        })?;
+        manifest.flush()?;
         Ok(())
     })?;
-    manifest.flush()?;
-    manifest.get_ref().sync_all()?;
-    drop(manifest);
-    publish(stage, &dest)
+    publish(stage, &dest, Some(&budget))
 }
 
 fn lock_existing_store(root: &Path) -> Result<File, Error> {
@@ -116,12 +134,14 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
         return Err(invalid_data("unsupported snapshot manifest format"));
     }
 
-    let (stage, dest) = prepare_destination(&snapshot, new_dest)?;
+    let dest = resolve_destination(&snapshot, new_dest)?;
+    let stage = stage_destination(&dest, None)?;
     let catalog_path = stage.path().join(CATALOG_FILE);
     copy_file(
         open_file(&snapshot.join(CATALOG_FILE))?,
         &catalog_path,
         Some(FileDigest::read(&mut manifest)?),
+        None,
     )?;
 
     let output_generations = stage.path().join(GENERATIONS_DIR);
@@ -136,6 +156,7 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
             &input_generations.join(&name),
             &output_generations.join(&name),
             Some(FileDigest::read(&mut manifest)?),
+            None,
         )?;
         Ok(())
     })?;
@@ -162,7 +183,7 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
     }
 
     File::create_new(stage.path().join(LOCK_FILE))?.sync_all()?;
-    publish(stage, &dest)
+    publish(stage, &dest, None)
 }
 
 fn checkpoint(root: &Path) -> Result<(), Error> {
@@ -353,11 +374,12 @@ fn copy_generation(
     source: &Path,
     dest: &Path,
     expected: Option<FileDigest>,
+    budget: Option<&SpaceBudget>,
 ) -> Result<FileDigest, Error> {
     let mut input = open_file(source)?;
     verify_generation(object, &mut input)?;
     input.rewind()?;
-    copy_file(input, dest, expected)
+    copy_file(input, dest, expected, budget)
 }
 
 fn verify_generation(object: &Object, input: &mut File) -> Result<(), Error> {
@@ -405,6 +427,7 @@ fn copy_file(
     mut input: File,
     dest: &Path,
     expected: Option<FileDigest>,
+    budget: Option<&SpaceBudget>,
 ) -> Result<FileDigest, Error> {
     let len = input.metadata()?.len();
     if expected.is_some_and(|digest| digest.len != len) {
@@ -413,32 +436,47 @@ fn copy_file(
             dest.display()
         )));
     }
-    let mut output = File::create_new(dest)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0; 64 * 1024];
-    let mut remaining = len;
-    while remaining != 0 {
-        let chunk = remaining.min(buffer.len() as u64) as usize;
-        input.read_exact(&mut buffer[..chunk])?;
-        output.write_all(&buffer[..chunk])?;
-        hasher.update(&buffer[..chunk]);
-        remaining -= chunk as u64;
-    }
-    if input.read(&mut [0])? != 0 {
-        return Err(invalid_data("input grew while copying the snapshot"));
-    }
-    let digest = FileDigest {
-        len,
-        hash: *hasher.finalize().as_bytes(),
+    write_staged_file(dest, budget, |output| {
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = [0; 64 * 1024];
+        let mut remaining = len;
+        while remaining != 0 {
+            let chunk = remaining.min(buffer.len() as u64) as usize;
+            input.read_exact(&mut buffer[..chunk])?;
+            output.write_all(&buffer[..chunk])?;
+            hasher.update(&buffer[..chunk]);
+            remaining -= chunk as u64;
+        }
+        if input.read(&mut [0])? != 0 {
+            return Err(invalid_data("input grew while copying the snapshot"));
+        }
+        let digest = FileDigest {
+            len,
+            hash: *hasher.finalize().as_bytes(),
+        };
+        if expected.is_some_and(|expected| expected != digest) {
+            return Err(invalid_data(format!(
+                "snapshot hash mismatch for {}",
+                dest.display()
+            )));
+        }
+        Ok(digest)
+    })
+}
+
+fn write_staged_file<T>(
+    path: &Path,
+    budget: Option<&SpaceBudget>,
+    write: impl FnOnce(&mut dyn Write) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let dir = path.parent().expect("staging file has a parent");
+    let mut file = staging_metadata(dir, budget, || File::create_new(path))?;
+    let result = match budget {
+        Some(budget) => write(&mut budget.writer(dir, &mut file))?,
+        None => write(&mut file)?,
     };
-    if expected.is_some_and(|expected| expected != digest) {
-        return Err(invalid_data(format!(
-            "snapshot hash mismatch for {}",
-            dest.display()
-        )));
-    }
-    output.sync_all()?;
-    Ok(digest)
+    file.sync_all()?;
+    Ok(result)
 }
 
 fn checked_root(path: &Path) -> io::Result<PathBuf> {
@@ -461,7 +499,7 @@ fn is_link(metadata: &Metadata) -> bool {
     }
 }
 
-fn require_dir(path: &Path) -> io::Result<()> {
+pub(super) fn require_dir(path: &Path) -> io::Result<()> {
     check_kind(
         path,
         &fs::symlink_metadata(path)?,
@@ -510,7 +548,7 @@ fn open_file(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-fn prepare_destination(source: &Path, dest: &Path) -> io::Result<(TempDir, PathBuf)> {
+fn resolve_destination(source: &Path, dest: &Path) -> io::Result<PathBuf> {
     let name = dest.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -536,23 +574,41 @@ fn prepare_destination(source: &Path, dest: &Path) -> io::Result<(TempDir, PathB
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    Ok(dest)
+}
 
+fn stage_destination(dest: &Path, budget: Option<&SpaceBudget>) -> io::Result<TempDir> {
+    let parent = dest.parent().expect("destination has a parent");
+    let name = dest.file_name().expect("destination has a name");
     // Use a prefix that cannot produce the requested destination name.
     let prefix = if name.as_encoded_bytes().starts_with(b".") {
         "strata-stage-"
     } else {
         ".strata-stage-"
     };
-    let stage = tempfile::Builder::new().prefix(prefix).tempdir_in(parent)?;
-    Ok((stage, dest))
+    staging_metadata(parent, budget, || {
+        tempfile::Builder::new().prefix(prefix).tempdir_in(parent)
+    })
 }
 
-fn publish(mut stage: TempDir, dest: &Path) -> Result<(), Error> {
+fn staging_metadata<T>(
+    dir: &Path,
+    budget: Option<&SpaceBudget>,
+    operation: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    match budget {
+        Some(budget) => budget.with_metadata(dir, operation),
+        None => operation(),
+    }
+}
+
+fn publish(mut stage: TempDir, dest: &Path, budget: Option<&SpaceBudget>) -> Result<(), Error> {
     sync_dir(&stage.path().join(GENERATIONS_DIR))?;
     sync_dir(stage.path())?;
-    rename_no_replace(stage.path(), dest)?;
+    let parent = dest.parent().expect("destination has a parent");
+    staging_metadata(parent, budget, || rename_no_replace(stage.path(), dest))?;
     stage.disable_cleanup(true);
-    sync_dir(dest.parent().expect("destination has a parent"))?;
+    sync_dir(parent)?;
     Ok(())
 }
 

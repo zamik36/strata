@@ -2,6 +2,7 @@ use std::fs::{self, Metadata};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::is_put_temp;
 use rusqlite::{OpenFlags, Statement};
 
 use super::{
@@ -120,13 +121,6 @@ fn generation_id(name: &str) -> Option<[u8; 16]> {
         return None;
     }
     Some(u128::from_str_radix(hex, 16).ok()?.to_be_bytes())
-}
-
-fn is_put_temp(name: &str) -> bool {
-    // Store::put uses tempfile 3.27's default six ASCII alphanumeric characters.
-    name.strip_prefix(".put-").is_some_and(|suffix| {
-        suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-    })
 }
 
 #[cfg(test)]
