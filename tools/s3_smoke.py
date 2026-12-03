@@ -11,10 +11,16 @@ import socket
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection, parse_headers
+from urllib.parse import urlsplit
+from xml.etree import ElementTree
 
 import boto3
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
 from botocore.config import Config
+from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
 
@@ -42,13 +48,15 @@ def running_server(binary, root, port, env):
         child.wait(timeout=10)
 
 
-def expect_error(call, statuses):
+def expect_error(call, statuses, code=None):
     try:
         call()
     except ClientError as error:
         status = error.response["ResponseMetadata"]["HTTPStatusCode"]
         if status not in statuses:
             raise AssertionError(f"expected {statuses}, received {status}") from error
+        if code is not None:
+            assert error.response["Error"]["Code"] == code, error.response
     else:
         raise AssertionError(f"expected an HTTP error in {statuses}")
 
@@ -65,6 +73,72 @@ def filesystem_bytes(root):
     if not entries or not hasattr(entries[0], "st_blocks"):
         return None
     return sum(entry.st_blocks * 512 for entry in entries)
+
+
+def check_delete_bucket_uploads(sdk, endpoint, credentials):
+    bucket = {"Bucket": "upload-fence-bucket"}
+    obj = {**bucket, "Key": "staged"}
+    address = urlsplit(endpoint)
+    path = f"/{bucket['Bucket']}/{obj['Key']}"
+    body = b"staged upload"
+
+    for mode in ("ordinary", "create-only", "matching"):
+        sdk.create_bucket(**bucket)
+        assert sdk.list_objects_v2(**bucket)["KeyCount"] == 0
+        headers = {"Host": address.netloc, "Content-Length": str(len(body)),
+                   "Expect": "100-continue"}
+        if mode == "create-only":
+            headers["If-None-Match"] = "*"
+        elif mode == "matching":
+            headers["If-Match"] = sdk.put_object(**obj, Body=b"old")["ETag"]
+        request = AWSRequest(method="PUT", url=endpoint + path, data=body, headers=headers)
+        S3SigV4Auth(credentials, "s3", sdk.meta.region_name).add_auth(request)
+
+        with closing(HTTPConnection(address.hostname, address.port, timeout=10)) as connection:
+            connection.putrequest("PUT", path, skip_host=True, skip_accept_encoding=True)
+            for name, value in request.headers.items():
+                connection.putheader(name, value)
+            connection.endheaders()
+            # The server polls the body only after registering the upload.
+            with connection.sock.makefile("rb", buffering=0) as interim:
+                status = interim.readline(1024).split(maxsplit=2)
+                assert status[:2] == [b"HTTP/1.1", b"100"], (mode, status)
+                parse_headers(interim)
+            if mode == "matching":
+                expect_error(lambda: sdk.delete_bucket(**bucket), {409}, "BucketNotEmpty")
+                sdk.delete_object(**obj)
+            expect_error(lambda: sdk.delete_bucket(**bucket), {409}, "OperationAborted")
+            expect_error(lambda: sdk.create_bucket(**bucket), {409}, "BucketAlreadyOwnedByYou")
+            connection.send(body)
+            with connection.getresponse() as response:
+                payload = response.read()
+                if mode == "matching":
+                    assert response.status == 404, payload
+                    assert ElementTree.fromstring(payload).findtext("Code") == "NoSuchKey"
+                else:
+                    assert response.status == 200, (mode, response.status, payload)
+
+        if mode != "matching":
+            assert read(sdk, obj)[1] == body
+            expect_error(lambda: sdk.delete_bucket(**bucket), {409}, "BucketNotEmpty")
+            sdk.delete_object(**obj)
+        assert sdk.delete_bucket(**bucket)["ResponseMetadata"]["HTTPStatusCode"] == 204
+        expect_error(lambda: sdk.delete_bucket(**bucket), {404}, "NoSuchBucket")
+
+    sdk.create_bucket(**bucket)
+    assert sdk.list_objects_v2(**bucket)["KeyCount"] == 0
+    # Read the wire to verify that the DELETE response contains no body.
+    path = f"/{bucket['Bucket']}"
+    request = AWSRequest(method="DELETE", url=endpoint + path, headers={"Host": address.netloc})
+    S3SigV4Auth(credentials, "s3", sdk.meta.region_name).add_auth(request)
+    with closing(HTTPConnection(address.hostname, address.port, timeout=10)) as connection:
+        connection.request("DELETE", path, headers=dict(request.headers))
+        with connection.sock.makefile("rb") as wire:
+            assert wire.readline(1024).split(maxsplit=2)[:2] == [b"HTTP/1.1", b"204"]
+            headers = parse_headers(wire)
+            assert headers.get("Content-Length", "0") == "0"
+            assert "Transfer-Encoding" not in headers
+            assert wire.read() == b""
 
 
 def exercise(binary, aws, admin, directory, profile):
@@ -106,24 +180,29 @@ def exercise(binary, aws, admin, directory, profile):
         )
 
     sdk = client(env["AWS_SECRET_ACCESS_KEY"])
+    bad_sdk = client("intentionally-wrong")
+    credentials = Credentials(env["AWS_ACCESS_KEY_ID"], env["AWS_SECRET_ACCESS_KEY"])
     obj = {"Bucket": "demo-bucket", "Key": "telemetry/day 01/лог.bin"}
+    bucket = {"Bucket": obj["Bucket"]}
     payload = bytes(range(251)) * 3000
     etag = '"' + hashlib.md5(payload, usedforsecurity=False).hexdigest() + '"'
     with running_server(binary, root, port, env):
         sdk.create_bucket(Bucket=obj["Bucket"])
         sdk.head_bucket(Bucket=obj["Bucket"])
-        expect_error(lambda: client("intentionally-wrong").head_bucket(Bucket=obj["Bucket"]), {403})
+        expect_error(lambda: bad_sdk.head_bucket(**bucket), {403})
         result = sdk.put_object(**obj, Body=payload, ContentType="application/x-strata-demo")
         assert result["ETag"] == etag
         metadata = sdk.head_object(**obj)
         assert (metadata["ContentLength"], metadata["ETag"]) == (len(payload), etag)
         assert metadata["ContentType"] == "application/x-strata-demo"
+        expect_error(lambda: sdk.delete_bucket(**bucket), {409}, "BucketNotEmpty")
         # Invalid integrity or a failed precondition must leave the visible object intact.
         wrong_digest = base64.b64encode(bytes(16)).decode("ascii")
         expect_error(lambda: sdk.put_object(**obj, Body=b"changed", ContentMD5=wrong_digest),
                      {400, 501})
         expect_error(lambda: sdk.put_object(**obj, Body=b"changed", IfNoneMatch="*"),
                      {400, 412, 501})
+        check_delete_bucket_uploads(sdk, endpoint, credentials)
         if aws:
             upload = directory / "upload.bin"
             upload.write_bytes(payload)
@@ -135,6 +214,16 @@ def exercise(binary, aws, admin, directory, profile):
                 subprocess.run(cli + operation, env=env, check=True,
                                stdout=subprocess.DEVNULL, timeout=30)
             assert downloaded.read_bytes() == payload
+            nonempty = subprocess.run(cli + ["delete-bucket", "--bucket", obj["Bucket"]],
+                                      env=env, capture_output=True, timeout=30)
+            assert nonempty.returncode != 0 and b"(BucketNotEmpty)" in nonempty.stderr, nonempty
+            target = ["--bucket", "cli-delete-bucket"]
+            for operation in ("create-bucket", "delete-bucket"):
+                subprocess.run(cli + [operation, *target], env=env, check=True,
+                               stdout=subprocess.DEVNULL, timeout=30)
+            missing = subprocess.run(cli + ["delete-bucket", *target],
+                                     env=env, capture_output=True, timeout=30)
+            assert missing.returncode != 0 and b"(NoSuchBucket)" in missing.stderr, missing
 
     if admin:
         snapshot, restored = directory / "snapshot", directory / "restored"
@@ -160,10 +249,22 @@ def exercise(binary, aws, admin, directory, profile):
         sdk.put_object(**obj, Body=b"")
         assert read(sdk, obj)[1] == b""
         sdk.delete_object(**obj)
+        if aws:
+            sdk.delete_object(**bucket, Key="from-cli")
+        # These failures are checked against an empty bucket that a valid DELETE can remove.
+        expect_error(lambda: bad_sdk.delete_bucket(**bucket), {403}, "SignatureDoesNotMatch")
+        sdk.head_bucket(**bucket)
+        expect_error(lambda: sdk.delete_bucket(**bucket, ExpectedBucketOwner="123456789012"),
+                     {501}, "NotImplemented")
+        sdk.head_bucket(**bucket)
+        assert sdk.delete_bucket(**bucket)["ResponseMetadata"]["HTTPStatusCode"] == 204
 
     with running_server(binary, root, port, env):
+        expect_error(lambda: sdk.delete_bucket(**bucket), {404}, "NoSuchBucket")
+        expect_error(lambda: sdk.put_object(**obj, Body=b"stale"), {404}, "NoSuchBucket")
+        sdk.create_bucket(**bucket)
         expect_error(lambda: sdk.head_object(**obj), {404})
-    print("S3 smoke passed: signed PUT/GET/HEAD/DELETE, Range, rejection and two restarts")
+    print("S3 smoke passed: signed object operations, Range, DeleteBucket, upload races and restarts")
     if profile:
         from garage_baseline import BUCKET, corpus, describe, measure
 

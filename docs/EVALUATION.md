@@ -68,3 +68,7 @@ python tools/profile_corpus.py target/release/examples/profile
 cargo build --locked --release -p strata-server -p strata-store --bins
 python tools/s3_smoke.py target/release/strata-server --admin target/release/strata-admin --profile
 ```
+
+### Размер исполняемых файлов перед добавлением TLS · 4 декабря 2026
+
+После реализации условных GET/HEAD и DeleteBucket сервер для `x86_64-unknown-linux-gnu` занимает **11 084 696 байт**, утилита `strata-admin` — **3 023 968 байт**. Измерены обычные файлы после приведённой выше сборки Cargo с rustc 1.100.1, без дополнительного strip и упаковки. В размер не входят системные библиотеки, данные и контейнерный образ. SHA-256 сервера — `6fa21c5c65322daaa33e03fae6c7eb86ab63260c0cfdc1f8479a76e700dd67e9`. Это отдельная сборка от использованной в [сравнении с Garage](COMPARISON.md).

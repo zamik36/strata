@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use super::{Error, ObjectMeta, Store};
+use super::{Error, ObjectMeta, PutUpload};
 
 /// A precondition on the current object for [`crate::Store::put_conditional`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,13 +21,13 @@ pub enum PutCondition<'a> {
     IfMatch(&'a str),
 }
 
-pub(super) enum PublicationCondition<'a> {
-    IfAbsent(&'a DeleteWatch),
-    IfMatch(&'a str),
+pub(super) enum PublicationCondition {
+    IfAbsent(DeleteWatch),
+    IfMatch(String),
 }
 
-impl PublicationCondition<'_> {
-    pub(super) fn check(self, tx: &Transaction<'_>, bucket: &str, key: &str) -> Result<(), Error> {
+impl PublicationCondition {
+    pub(super) fn check(&self, tx: &Transaction<'_>, bucket: &str, key: &str) -> Result<(), Error> {
         let current = tx
             .query_row(
                 "SELECT etag FROM objects WHERE bucket = ?1 AND key = ?2",
@@ -44,7 +44,7 @@ impl PublicationCondition<'_> {
             }
             (Self::IfMatch(_), None) => Err(Error::NoSuchKey),
             (Self::IfMatch(expected), Some(current))
-                if expected == format!("{:x}", md5::Digest(current)) =>
+                if *expected == format!("{:x}", md5::Digest(current)) =>
             {
                 Ok(())
             }
@@ -133,10 +133,7 @@ impl Drop for DeleteWatch {
 
 /// A create-only PUT registered before its body is received. Dropping this
 /// handle cancels the observation without touching the object.
-pub struct CreateUpload {
-    pub(super) store: Arc<Store>,
-    pub(super) watch: DeleteWatch,
-}
+pub struct CreateUpload(pub(super) PutUpload);
 
 impl CreateUpload {
     /// Publishes the body under the key and condition fixed at registration.
@@ -145,13 +142,7 @@ impl CreateUpload {
         input: impl std::io::Read,
         content_type: Option<&str>,
     ) -> Result<ObjectMeta, Error> {
-        self.store.put_inner(
-            &self.watch.bucket,
-            &self.watch.key,
-            input,
-            content_type,
-            Some(PublicationCondition::IfAbsent(&self.watch)),
-        )
+        self.0.finish(input, content_type)
     }
 }
 

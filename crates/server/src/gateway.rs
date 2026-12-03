@@ -1,5 +1,5 @@
 //! Path-style S3 over local HTTP, using header SigV4 and a single credential.
-//! Complete PUT bodies are verified before calling the store. Downloads keep
+//! Complete PUT bodies are verified before publication. Downloads keep
 //! one immutable generation open and read it only as the client consumes it.
 
 use std::ops::Range as ByteRange;
@@ -9,7 +9,9 @@ use async_trait::async_trait;
 use base64_simd::URL_SAFE_NO_PAD;
 use futures_util::{StreamExt, stream};
 use hyper::body::Bytes;
-use hyper::header::{CONTENT_LENGTH, CONTENT_RANGE, IF_MATCH, IF_NONE_MATCH};
+use hyper::header::{
+    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderValue, IF_MATCH, IF_NONE_MATCH, RANGE,
+};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use s3s::access::{S3Access, S3AccessContext};
 use s3s::auth::{Credentials, SimpleAuth};
@@ -17,11 +19,11 @@ use s3s::checksum::ChecksumHasher;
 use s3s::config::{S3Config, StaticConfigProvider};
 use s3s::crypto::{Checksum, Md5};
 use s3s::dto::{
-    Bucket, CommonPrefix, CreateBucketInput, CreateBucketOutput, DeleteObjectInput,
-    DeleteObjectOutput, ETag, ETagCondition, EncodingType, GetObjectInput, GetObjectOutput,
-    HeadBucketInput, HeadBucketOutput, HeadObjectInput, HeadObjectOutput, ListBucketsInput,
-    ListBucketsOutput, ListObjectsV2Input, ListObjectsV2Output, Object, ObjectStorageClass, Owner,
-    PutObjectInput, PutObjectOutput, Range, StreamingBlob,
+    Bucket, CommonPrefix, CreateBucketInput, CreateBucketOutput, DeleteBucketInput,
+    DeleteBucketOutput, DeleteObjectInput, DeleteObjectOutput, ETag, ETagCondition, EncodingType,
+    GetObjectInput, GetObjectOutput, HeadBucketInput, HeadBucketOutput, HeadObjectInput,
+    HeadObjectOutput, ListBucketsInput, ListBucketsOutput, ListObjectsV2Input, ListObjectsV2Output,
+    Object, ObjectStorageClass, Owner, PutObjectInput, PutObjectOutput, Range, StreamingBlob,
 };
 use s3s::header::X_AMZ_CONTENT_SHA256;
 use s3s::path::check_bucket_name;
@@ -35,7 +37,7 @@ use strata_store::listing::{
     ListEntry, ListObjects, MAX_BUCKET_BYTES, MAX_BUCKETS_PER_LIST, MAX_BUCKETS_PER_PAGE,
     MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
 };
-use strata_store::{CreateUpload, Error as StoreError, ObjectReader, PutCondition, Store};
+use strata_store::{Error as StoreError, ObjectReader, PutCondition, Store};
 
 use crate::ConnectionSlot;
 
@@ -43,11 +45,6 @@ pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: u64 = 256 * 1024;
 const REGION: &str = "us-east-1";
 
-enum UploadMode {
-    Replace,
-    Create(CreateUpload),
-    Match(String),
-}
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 pub(crate) fn service(store: Store, auth: SimpleAuth) -> S3Service {
@@ -77,8 +74,9 @@ impl S3Access for LocalProfile {
         let operation = cx.s3_op().name();
         let operation_headers: &[&str] = match operation {
             "PutObject" => &["content-type", "content-md5", "if-match", "if-none-match"],
-            "GetObject" | "HeadObject" => &["range"],
-            "CreateBucket" | "HeadBucket" | "DeleteObject" | "ListBuckets" | "ListObjectsV2" => &[],
+            "GetObject" | "HeadObject" => &["range", "if-match", "if-none-match"],
+            "CreateBucket" | "HeadBucket" | "DeleteBucket" | "DeleteObject" | "ListBuckets"
+            | "ListObjectsV2" => &[],
             _ => return Err(S3ErrorCode::NotImplemented.into()),
         };
         let query = cx.uri().query().unwrap_or_default();
@@ -128,8 +126,7 @@ impl S3Access for LocalProfile {
             // s3s also accepts unquoted tags and may parse a list as one strong tag.
             match (if_match, if_none_match) {
                 (None, None | Some(b"*")) => {}
-                (Some([b'"', tag @ .., b'"']), None)
-                    if tag.iter().all(|byte| matches!(byte, b'!' | b'#'..=b'~')) => {}
+                (Some(tag), None) if is_quoted_strong_etag(tag) => {}
                 _ => {
                     return Err(s3_error!(
                         InvalidRequest,
@@ -138,6 +135,26 @@ impl S3Access for LocalProfile {
                 }
             }
         } else {
+            if matches!(operation, "GetObject" | "HeadObject") {
+                // s3s 0.17 parses the missing digits of a suffix as zero.
+                if headers.get(RANGE).is_some_and(|value| value == "bytes=-") {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "Missing byte range suffix length"
+                    ));
+                }
+                for name in [IF_MATCH, IF_NONE_MATCH] {
+                    if let Some(value) = headers.get(&name)
+                        && value != "*"
+                        && !is_quoted_strong_etag(value.as_bytes())
+                    {
+                        return Err(s3_error!(
+                            InvalidRequest,
+                            "{name} requires one quoted strong ETag or *"
+                        ));
+                    }
+                }
+            }
             if headers.get(CONTENT_LENGTH).is_some_and(|value| {
                 value
                     .to_str()
@@ -164,6 +181,11 @@ impl S3Access for LocalProfile {
         }
         Ok(())
     }
+}
+
+fn is_quoted_strong_etag(value: &[u8]) -> bool {
+    matches!(value, [b'"', tag @ .., b'"']
+        if tag.iter().all(|byte| matches!(byte, b'!' | b'#'..=b'~')))
 }
 
 fn check_list_buckets_query(query: &str) -> S3Result<()> {
@@ -267,6 +289,19 @@ impl S3 for Gateway {
         }))
     }
 
+    async fn delete_bucket(
+        &self,
+        request: S3Request<DeleteBucketInput>,
+    ) -> S3Result<S3Response<DeleteBucketOutput>> {
+        let (store, slot) = self.storage(&request)?;
+        let bucket = request.input.bucket;
+        blocking(slot, move || {
+            store.delete_bucket(&bucket).map_err(store_error)
+        })
+        .await?;
+        Ok(S3Response::new(DeleteBucketOutput::default()))
+    }
+
     async fn list_buckets(
         &self,
         request: S3Request<ListBucketsInput>,
@@ -301,21 +336,20 @@ impl S3 for Gateway {
             .content_length
             .ok_or(S3ErrorCode::MissingContentLength)?;
         let size = usize::try_from(size).map_err(|_| S3ErrorCode::InvalidRequest)?;
-        let mode = match (input.if_match, input.if_none_match) {
-            (None, None) => UploadMode::Replace,
-            (None, Some(ETagCondition::Any)) => {
-                let store = Arc::clone(&store);
-                let bucket = input.bucket.clone();
-                let key = input.key.clone();
-                let upload = blocking(slot.clone(), move || {
-                    store.begin_create(&bucket, &key).map_err(store_error)
-                })
-                .await?;
-                UploadMode::Create(upload)
-            }
-            (Some(ETagCondition::ETag(ETag::Strong(etag))), None) => UploadMode::Match(etag),
-            _ => return Err(S3ErrorCode::InvalidRequest.into()),
-        };
+        let upload = blocking(slot.clone(), move || {
+            let condition = match (&input.if_match, &input.if_none_match) {
+                (None, None) => None,
+                (None, Some(ETagCondition::Any)) => Some(PutCondition::IfAbsent),
+                (Some(ETagCondition::ETag(ETag::Strong(etag))), None) => {
+                    Some(PutCondition::IfMatch(etag))
+                }
+                _ => return Err(S3ErrorCode::InvalidRequest.into()),
+            };
+            store
+                .begin_put(&input.bucket, &input.key, condition)
+                .map_err(store_error)
+        })
+        .await?;
         let stream = input.body.ok_or(S3ErrorCode::IncompleteBody)?;
         let body = read_upload(stream, size).await?;
 
@@ -333,25 +367,9 @@ impl S3 for Gateway {
                     ));
                 }
             }
-            let result = match mode {
-                UploadMode::Replace => store.put(
-                    &input.bucket,
-                    &input.key,
-                    body.as_slice(),
-                    input.content_type.as_deref(),
-                ),
-                UploadMode::Create(upload) => {
-                    upload.finish(body.as_slice(), input.content_type.as_deref())
-                }
-                UploadMode::Match(etag) => store.put_conditional(
-                    &input.bucket,
-                    &input.key,
-                    body.as_slice(),
-                    input.content_type.as_deref(),
-                    PutCondition::IfMatch(&etag),
-                ),
-            };
-            let meta = result.map_err(store_error)?;
+            let meta = upload
+                .finish(body.as_slice(), input.content_type.as_deref())
+                .map_err(store_error)?;
             Ok(S3Response::new(PutObjectOutput {
                 e_tag: Some(ETag::Strong(meta.etag)),
                 ..Default::default()
@@ -370,6 +388,11 @@ impl S3 for Gateway {
             store.get(&input.bucket, &input.key).map_err(store_error)
         })
         .await?;
+        check_read_conditions(
+            &reader.meta.etag,
+            input.if_match.as_ref(),
+            input.if_none_match.as_ref(),
+        )?;
         let len = reader.meta.len;
         let range = resolve_range(input.range.as_ref(), len)?;
         let content_range = input
@@ -402,6 +425,11 @@ impl S3 for Gateway {
                 .meta)
         })
         .await?;
+        check_read_conditions(
+            &meta.etag,
+            input.if_match.as_ref(),
+            input.if_none_match.as_ref(),
+        )?;
         let range = resolve_range(input.range.as_ref(), meta.len)?;
         Ok(S3Response::new(HeadObjectOutput {
             accept_ranges: Some("bytes".to_owned()),
@@ -755,6 +783,8 @@ fn store_error(error: StoreError) -> S3Error {
         StoreError::NoSuchBucket => S3ErrorCode::NoSuchBucket,
         StoreError::NoSuchKey => S3ErrorCode::NoSuchKey,
         StoreError::BucketAlreadyExists => S3ErrorCode::BucketAlreadyOwnedByYou,
+        StoreError::BucketNotEmpty => S3ErrorCode::BucketNotEmpty,
+        StoreError::BucketUploadInProgress => S3ErrorCode::OperationAborted,
         StoreError::PreconditionFailed => S3ErrorCode::PreconditionFailed,
         StoreError::ConditionalRequestConflict => S3ErrorCode::ConditionalRequestConflict,
         _ => S3ErrorCode::InternalError,
@@ -795,6 +825,41 @@ fn upload_error(error: StdError) -> S3Error {
     S3Error::with_source(code, error)
 }
 
+/// Called after lookup and before checking range satisfiability. Each field
+/// accepts one ASCII quoted strong tag or `*`. Dates and If-Range are rejected
+/// by the request profile. When both fields are present, If-Match goes first.
+/// See AWS [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html),
+/// [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html),
+/// [RFC 9110 §13.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2),
+/// and [RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2).
+fn check_read_conditions(
+    etag: &str,
+    if_match: Option<&ETagCondition>,
+    if_none_match: Option<&ETagCondition>,
+) -> S3Result<()> {
+    let matches_current = |condition: &ETagCondition| {
+        condition.is_any() || condition.as_etag().and_then(ETag::as_strong) == Some(etag)
+    };
+    if if_match.is_some_and(|condition| !matches_current(condition)) {
+        return Err(S3ErrorCode::PreconditionFailed.into());
+    }
+    if if_none_match.is_some_and(matches_current) {
+        // The s3s GetObject/HeadObject serializers ignore S3Response::status.
+        // Its NotModified error serializer emits headers without an XML body.
+        let mut response = S3Error::from(S3ErrorCode::NotModified);
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            ETAG,
+            ETag::Strong(etag.to_owned())
+                .to_http_header()
+                .map_err(|error| s3_error!(error, InternalError))?,
+        );
+        response.set_headers(headers);
+        return Err(response);
+    }
+    Ok(())
+}
+
 fn resolve_range(range: Option<&Range>, len: u64) -> S3Result<ByteRange<u64>> {
     let Some(range) = range else {
         return Ok(0..len);
@@ -806,6 +871,7 @@ fn resolve_range(range: Option<&Range>, len: u64) -> S3Result<ByteRange<u64>> {
     }
     let mut error = S3Error::from(S3ErrorCode::InvalidRange);
     let mut headers = hyper::HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
     headers.insert(
         CONTENT_RANGE,
         format!("bytes */{len}")

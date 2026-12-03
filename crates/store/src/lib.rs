@@ -33,6 +33,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
@@ -50,7 +51,7 @@ pub mod maintenance;
 mod space;
 
 pub use conditional::{CreateUpload, PutCondition};
-use conditional::{DeleteWatch, DeleteWatches, PublicationCondition};
+use conditional::{DeleteWatches, PublicationCondition};
 
 const APPLICATION_ID: i32 = 0x5354_5241;
 const SCHEMA_VERSION: i32 = 1;
@@ -96,6 +97,8 @@ pub enum Error {
     NoSuchBucket,
     NoSuchKey,
     BucketAlreadyExists,
+    BucketNotEmpty,
+    BucketUploadInProgress,
     PreconditionFailed,
     ConditionalRequestConflict,
     AlreadyOpen,
@@ -110,6 +113,8 @@ impl fmt::Display for Error {
             Self::NoSuchBucket => f.write_str("bucket does not exist"),
             Self::NoSuchKey => f.write_str("object key does not exist"),
             Self::BucketAlreadyExists => f.write_str("bucket already exists"),
+            Self::BucketNotEmpty => f.write_str("bucket contains objects"),
+            Self::BucketUploadInProgress => f.write_str("bucket has an active upload; retry later"),
             Self::PreconditionFailed => f.write_str("object does not satisfy the PUT condition"),
             Self::ConditionalRequestConflict => {
                 f.write_str("object deleted during conditional PUT")
@@ -183,10 +188,63 @@ pub struct Store {
     catalog: Mutex<Connection>,
     generations: PathBuf,
     space: space::SpaceBudget,
+    active_uploads: Arc<ActiveUploads>,
     delete_watches: Arc<DeleteWatches>,
     legacy_verify: Mutex<()>,
     // Drop the SQLite connection before releasing the process lock.
     _writer_lock: WriterLock,
+}
+
+// Registration and bucket deletion take the catalog lock before this lock.
+// Dropping a registration needs only this lock, including from async callers.
+#[derive(Debug, Default)]
+struct ActiveUploads(Mutex<HashMap<Arc<str>, usize>>);
+
+impl ActiveUploads {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Arc<str>, usize>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct RegisteredPut {
+    condition: Option<PublicationCondition>,
+    active: ActiveUpload,
+}
+
+struct ActiveUpload {
+    uploads: Arc<ActiveUploads>,
+    bucket: Arc<str>,
+}
+
+impl Drop for ActiveUpload {
+    fn drop(&mut self) {
+        let mut active = self.uploads.lock();
+        let count = active
+            .get_mut(self.bucket.as_ref())
+            .expect("registered upload");
+        *count -= 1;
+        if *count == 0 {
+            active.remove(self.bucket.as_ref());
+        }
+    }
+}
+
+/// A PUT registered before its body is received. Dropping this handle
+/// cancels the upload and releases its bucket registration.
+pub struct PutUpload {
+    put: RegisteredPut,
+    key: String,
+    store: Arc<Store>,
+}
+
+impl PutUpload {
+    /// Publishes the body under the bucket, key and condition fixed at registration.
+    pub fn finish(self, input: impl Read, content_type: Option<&str>) -> Result<ObjectMeta, Error> {
+        self.store
+            .put_inner(self.put, &self.key, input, content_type)
+    }
 }
 
 impl Store {
@@ -212,6 +270,7 @@ impl Store {
             catalog: Mutex::new(catalog),
             generations,
             space: space::SpaceBudget::new(),
+            active_uploads: Arc::default(),
             delete_watches: Arc::default(),
             legacy_verify: Mutex::new(()),
             _writer_lock: writer_lock,
@@ -236,6 +295,36 @@ impl Store {
         require_bucket(&catalog, bucket.as_bytes())
     }
 
+    /// Commits removal of an existing empty bucket, allowing immediate name reuse.
+    /// A bucket with objects returns [Error::BucketNotEmpty]. An empty bucket
+    /// with a registered PUT returns [Error::BucketUploadInProgress]; retry
+    /// after the upload finishes or is cancelled. A commit error can leave the
+    /// outcome unknown. Unreferenced generations are reclaimed by offline GC.
+    pub fn delete_bucket(&self, bucket: &str) -> Result<(), Error> {
+        let mut catalog = self.catalog()?;
+        let tx = catalog.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let nonempty: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM objects WHERE bucket = ?1)
+                 FROM buckets WHERE name = ?1",
+                [bucket.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NoSuchBucket)?;
+        if nonempty {
+            return Err(Error::BucketNotEmpty);
+        }
+        if self.active_uploads.lock().contains_key(bucket) {
+            return Err(Error::BucketUploadInProgress);
+        }
+        tx.execute("DELETE FROM buckets WHERE name = ?1", [bucket.as_bytes()])?;
+        storage_boundary!("delete_bucket.before_commit");
+        tx.commit()?;
+        storage_boundary!("delete_bucket.after_commit");
+        Ok(())
+    }
+
     /// Streams and publishes a new generation, replacing any previous one.
     pub fn put(
         &self,
@@ -244,8 +333,8 @@ impl Store {
         input: impl Read,
         content_type: Option<&str>,
     ) -> Result<ObjectMeta, Error> {
-        self.head_bucket(bucket)?;
-        self.put_inner(bucket, key, input, content_type, None)
+        let put = self.register_put(bucket, key, None)?;
+        self.put_inner(put, key, input, content_type)
     }
 
     /// Streams a new generation and publishes it only if `condition` holds
@@ -260,43 +349,69 @@ impl Store {
         content_type: Option<&str>,
         condition: PutCondition<'_>,
     ) -> Result<ObjectMeta, Error> {
-        let watch;
-        let condition = match condition {
-            PutCondition::IfAbsent => {
-                watch = self.watch_create(bucket, key)?;
-                PublicationCondition::IfAbsent(&watch)
-            }
-            PutCondition::IfMatch(etag) => {
-                self.head_bucket(bucket)?;
-                PublicationCondition::IfMatch(etag)
-            }
-        };
-        self.put_inner(bucket, key, input, content_type, Some(condition))
+        let put = self.register_put(bucket, key, Some(condition))?;
+        self.put_inner(put, key, input, content_type)
     }
 
     /// Starts observing committed deletes before receiving a create-only upload.
     /// The returned handle holds no catalog lock while waiting for input.
     pub fn begin_create(self: &Arc<Self>, bucket: &str, key: &str) -> Result<CreateUpload, Error> {
-        Ok(CreateUpload {
-            watch: self.watch_create(bucket, key)?,
+        self.begin_put(bucket, key, Some(PutCondition::IfAbsent))
+            .map(CreateUpload)
+    }
+
+    /// Checks the bucket and registers a PUT before the caller reads its body.
+    /// The bucket cannot be removed while the returned handle is active.
+    pub fn begin_put(
+        self: &Arc<Self>,
+        bucket: &str,
+        key: &str,
+        condition: Option<PutCondition<'_>>,
+    ) -> Result<PutUpload, Error> {
+        Ok(PutUpload {
+            put: self.register_put(bucket, key, condition)?,
+            key: key.to_owned(),
             store: Arc::clone(self),
         })
     }
 
-    fn watch_create(&self, bucket: &str, key: &str) -> Result<DeleteWatch, Error> {
+    fn register_put(
+        &self,
+        bucket: &str,
+        key: &str,
+        condition: Option<PutCondition<'_>>,
+    ) -> Result<RegisteredPut, Error> {
         let catalog = self.catalog()?;
         require_bucket(&catalog, bucket.as_bytes())?;
-        Ok(self.delete_watches.watch(bucket, key))
+        let condition = condition.map(|condition| match condition {
+            PutCondition::IfAbsent => {
+                PublicationCondition::IfAbsent(self.delete_watches.watch(bucket, key))
+            }
+            PutCondition::IfMatch(etag) => PublicationCondition::IfMatch(etag.to_owned()),
+        });
+        let bucket: Arc<str> = Arc::from(bucket);
+        *self
+            .active_uploads
+            .lock()
+            .entry(Arc::clone(&bucket))
+            .or_default() += 1;
+        Ok(RegisteredPut {
+            condition,
+            active: ActiveUpload {
+                uploads: Arc::clone(&self.active_uploads),
+                bucket,
+            },
+        })
     }
 
     fn put_inner(
         &self,
-        bucket: &str,
+        put: RegisteredPut,
         key: &str,
         input: impl Read,
         content_type: Option<&str>,
-        condition: Option<PublicationCondition<'_>>,
     ) -> Result<ObjectMeta, Error> {
+        let bucket = put.active.bucket.as_ref();
         let mut file = self.space.with_metadata(&self.generations, || {
             tempfile::Builder::new()
                 .prefix(".put-")
@@ -335,7 +450,7 @@ impl Store {
 
         // Finish filesystem staging before acquiring the catalog for publication.
         let generation = self.persist_generation(file, id)?;
-        if let Some(condition) = condition {
+        if let Some(condition) = &put.condition {
             let mut unpublished = TempPath::try_from_path(generation)?;
             self.sync_generation_dir()?;
             let mut catalog = self.catalog()?;

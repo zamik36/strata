@@ -7,6 +7,24 @@ use std::time::Duration;
 
 use tempfile::tempdir;
 
+struct PausedInput {
+    started: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+    input: Cursor<&'static [u8]>,
+}
+
+impl Read for PausedInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.input.position() == 0 {
+            self.started.send(()).map_err(io::Error::other)?;
+            self.resume
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(io::Error::other)?;
+        }
+        self.input.read(buf)
+    }
+}
+
 fn body(mut reader: ObjectReader) -> Vec<u8> {
     let mut bytes = Vec::new();
     reader.copy_range(0..reader.meta.len, &mut bytes).unwrap();
@@ -161,24 +179,6 @@ fn streaming_put_leaves_catalog_available() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Store>();
 
-    struct PausedInput {
-        started: mpsc::Sender<()>,
-        resume: mpsc::Receiver<()>,
-        input: Cursor<&'static [u8]>,
-    }
-
-    impl Read for PausedInput {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.input.position() == 0 {
-                self.started.send(()).map_err(io::Error::other)?;
-                self.resume
-                    .recv_timeout(Duration::from_secs(10))
-                    .map_err(io::Error::other)?;
-            }
-            self.input.read(buf)
-        }
-    }
-
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     store.create_bucket("b").unwrap();
@@ -208,6 +208,118 @@ fn streaming_put_leaves_catalog_available() {
         writer.join().unwrap().unwrap();
     });
     assert_eq!(body(store.get("b", "k").unwrap()), b"new");
+}
+
+#[test]
+fn delete_bucket_fences_staged_puts_before_name_reuse() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let etag = format!("{:x}", md5::compute(b"old"));
+    for condition in [
+        None,
+        Some(PutCondition::IfAbsent),
+        Some(PutCondition::IfMatch(&etag)),
+    ] {
+        store.create_bucket("b").unwrap();
+        let matching = matches!(condition, Some(PutCondition::IfMatch(_)));
+        if matching {
+            store.put("b", "k", &b"old"[..], None).unwrap();
+        }
+        let (started, wait_for_start) = mpsc::channel();
+        let (resume, wait_for_resume) = mpsc::channel();
+        let result = thread::scope(|scope| {
+            let store = &store;
+            let writer = scope.spawn(move || {
+                let input = PausedInput {
+                    started,
+                    resume: wait_for_resume,
+                    input: Cursor::new(&b"new"[..]),
+                };
+                match condition {
+                    Some(condition) => store.put_conditional("b", "k", input, None, condition),
+                    None => store.put("b", "k", input, None),
+                }
+            });
+            wait_for_start
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            if matching {
+                assert!(matches!(
+                    store.delete_bucket("b"),
+                    Err(Error::BucketNotEmpty)
+                ));
+                assert_eq!(body(store.get("b", "k").unwrap()), b"old");
+                store.delete("b", "k").unwrap();
+            }
+            assert!(matches!(
+                store.delete_bucket("b"),
+                Err(Error::BucketUploadInProgress)
+            ));
+            assert!(matches!(
+                store.create_bucket("b"),
+                Err(Error::BucketAlreadyExists)
+            ));
+            resume.send(()).unwrap();
+            writer.join().unwrap()
+        });
+        if matching {
+            assert!(matches!(result, Err(Error::NoSuchKey)));
+        } else {
+            result.unwrap();
+            assert!(matches!(
+                store.delete_bucket("b"),
+                Err(Error::BucketNotEmpty)
+            ));
+            assert_eq!(body(store.get("b", "k").unwrap()), b"new");
+            store.delete("b", "k").unwrap();
+        }
+        store.delete_bucket("b").unwrap();
+        assert!(matches!(store.delete_bucket("b"), Err(Error::NoSuchBucket)));
+        assert!(matches!(
+            store.put("b", "k", io::empty(), None),
+            Err(Error::NoSuchBucket)
+        ));
+        assert!(matches!(
+            store.put_conditional("b", "k", io::empty(), None, PutCondition::IfAbsent),
+            Err(Error::NoSuchBucket)
+        ));
+        store.create_bucket("b").unwrap();
+        assert!(matches!(store.get("b", "k"), Err(Error::NoSuchKey)));
+        store.delete_bucket("b").unwrap();
+    }
+    drop(store);
+    assert_eq!(maintenance::gc(dir.path(), true).unwrap().candidates, 3);
+    assert_eq!(maintenance::gc(dir.path(), false).unwrap().candidates, 0);
+}
+
+#[test]
+fn failed_or_cancelled_put_releases_its_bucket_registration() {
+    struct Fails;
+
+    impl Read for Fails {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("injected input failure"))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    store.create_bucket("b").unwrap();
+    let cancelled = store.begin_create("b", "k").unwrap();
+    let failed = store.begin_put("b", "k", None).unwrap();
+    assert!(matches!(failed.finish(Fails, None), Err(Error::Io(_))));
+    assert!(matches!(
+        store.delete_bucket("b"),
+        Err(Error::BucketUploadInProgress)
+    ));
+    drop(cancelled);
+    store.delete_bucket("b").unwrap();
+    assert!(matches!(
+        store.begin_put("b", "k", None),
+        Err(Error::NoSuchBucket)
+    ));
+    store.create_bucket("b").unwrap();
+    assert_eq!(store.generations.read_dir().unwrap().count(), 0);
 }
 
 #[test]
@@ -428,6 +540,8 @@ fn writer_child() {
             let point = std::env::var("STRATA_STORE_TEST_POINT").unwrap();
             let result = if point.starts_with("put.") {
                 store.put("b", "k", &b"new"[..], None).map(|_| ())
+            } else if point.starts_with("delete_bucket.") {
+                store.delete_bucket("b")
             } else {
                 store.delete("b", "k")
             };
@@ -625,5 +739,41 @@ fn interrupted_mutations_recover_at_commit_boundaries() {
             Some(bytes) => assert_eq!(&body(store.get("b", "k").unwrap()), bytes, "{point}"),
             None => assert!(matches!(store.get("b", "k"), Err(Error::NoSuchKey))),
         }
+    }
+}
+
+#[test]
+fn delete_bucket_recovers_and_can_retry_at_commit_boundaries() {
+    for (point, action, committed) in [
+        ("delete_bucket.before_commit", "error", false),
+        ("delete_bucket.before_commit", "exit", false),
+        ("delete_bucket.after_commit", "exit", true),
+    ] {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.create_bucket("b").unwrap();
+        drop(store);
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::writer_child", "--ignored", "--nocapture"])
+            .env("STRATA_STORE_TEST_ROOT", dir.path())
+            .env("STRATA_STORE_TEST_MODE", "barrier")
+            .env("STRATA_STORE_TEST_POINT", point)
+            .env("STRATA_STORE_TEST_ACTION", action)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if action == "exit" { 42 } else { 0 }),
+            "{point}: {output:?}"
+        );
+        let store = Store::open(dir.path()).unwrap();
+        if committed {
+            assert!(matches!(store.delete_bucket("b"), Err(Error::NoSuchBucket)));
+        } else {
+            store.head_bucket("b").unwrap();
+            store.delete_bucket("b").unwrap();
+        }
+        store.create_bucket("b").unwrap();
+        assert!(matches!(store.get("b", "k"), Err(Error::NoSuchKey)));
     }
 }
