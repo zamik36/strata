@@ -122,9 +122,9 @@ def running_garage():
                 docker("rm", "--force", "--volumes", *owned, prefix=prefix)
 
 
-def make_client(address, access_key, secret_key):
+def make_client(address, access_key, secret_key, *, region="garage"):
     return boto3.session.Session().client(
-        "s3", endpoint_url=f"http://{address}", region_name="garage",
+        "s3", endpoint_url=f"http://{address}", region_name=region,
         aws_access_key_id=access_key, aws_secret_access_key=secret_key,
         config=Config(
             signature_version="s3v4", s3={"addressing_style": "path", "payload_signing_enabled": True},
