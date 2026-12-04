@@ -1,5 +1,6 @@
 mod access;
 mod gateway;
+mod metrics;
 mod tls;
 
 use std::convert::Infallible;
@@ -28,7 +29,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 
 const USAGE: &str = "Usage: strata-server --data-dir DIR --listen 127.0.0.1:PORT \
-    [--tls-cert PEM --tls-key PEM] [--bucket-keys FILE]";
+    [--tls-cert PEM --tls-key PEM] [--bucket-keys FILE] [--metrics-listen SOCKET_ADDR]";
 const MAX_CONNECTIONS: usize = 16;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -40,6 +41,7 @@ struct ConnectionSlot(Arc<OwnedSemaphorePermit>);
 struct Args {
     data_dir: PathBuf,
     listen: SocketAddr,
+    metrics_listen: Option<SocketAddr>,
     tls: Option<tls::Files>,
     bucket_keys: Option<PathBuf>,
 }
@@ -49,6 +51,7 @@ impl Args {
         let mut args = env::args_os().skip(1);
         let mut data_dir = None;
         let mut listen = None;
+        let mut metrics_listen = None;
         let mut cert = None;
         let mut key = None;
         let mut bucket_keys = None;
@@ -67,6 +70,17 @@ impl Args {
                         return Err(
                             "--listen must be a loopback socket address (127.0.0.1:PORT or [::1]:PORT)",
                         );
+                    }
+                }
+                Some("--metrics-listen") if metrics_listen.is_none() => {
+                    let error = "--metrics-listen must be a loopback socket address (127.0.0.1:PORT or [::1]:PORT)";
+                    let address = args.next().ok_or(error)?;
+                    metrics_listen = address
+                        .to_str()
+                        .and_then(|value| value.parse::<SocketAddr>().ok())
+                        .filter(|address| address.ip().is_loopback());
+                    if metrics_listen.is_none() {
+                        return Err(error);
                     }
                 }
                 Some("--tls-cert") if cert.is_none() => {
@@ -96,6 +110,7 @@ impl Args {
         Ok(Some(Self {
             data_dir,
             listen: listen.ok_or(USAGE)?,
+            metrics_listen,
             tls,
             bucket_keys,
         }))
@@ -134,8 +149,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let store = tokio::task::spawn_blocking(move || Store::open(&args.data_dir)).await??;
     let listener = TcpListener::bind(args.listen).await?;
     let service = gateway::service(store, auth, keys);
+    let metrics_listener = match args.metrics_listen {
+        Some(address) => {
+            let listener = metrics::bind(address).await?;
+            eprintln!("Strata metrics listening on {}", listener.local_addr()?);
+            Some(listener)
+        }
+        None => None,
+    };
     eprintln!("Strata S3 listening on {}", listener.local_addr()?);
-    serve(listener, service, tls).await?;
+    if let Some(metrics_listener) = metrics_listener {
+        let metrics = Arc::new(metrics::Metrics::default());
+        tokio::select! {
+            result = serve(listener, service, tls, Some(metrics.clone())) => result?,
+            result = metrics::serve(metrics_listener, metrics) => result?,
+        }
+    } else {
+        serve(listener, service, tls, None).await?;
+    }
     Ok(())
 }
 
@@ -143,6 +174,7 @@ async fn serve(
     listener: TcpListener,
     service: S3Service,
     tls: Option<TlsAcceptor>,
+    metrics: Option<Arc<metrics::Metrics>>,
 ) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
@@ -156,14 +188,15 @@ async fn serve(
         let deadline = Instant::now() + CONNECTION_TIMEOUT;
         let service = service.clone();
         let tls = tls.clone();
+        let metrics = metrics.clone();
         tokio::spawn(async move {
             let _ = timeout_at(deadline, async {
                 if let Some(acceptor) = tls {
                     if let Ok(Ok(stream)) = timeout(HEADER_TIMEOUT, acceptor.accept(socket)).await {
-                        serve_http(stream, service, slot, true).await;
+                        serve_http(stream, service, slot, true, metrics.as_deref()).await;
                     }
                 } else {
-                    serve_http(socket, service, slot, false).await;
+                    serve_http(socket, service, slot, false, metrics.as_deref()).await;
                 }
             })
             .await;
@@ -176,10 +209,11 @@ async fn serve_http(
     service: S3Service,
     slot: ConnectionSlot,
     native_tls: bool,
+    metrics: Option<&metrics::Metrics>,
 ) {
     let handler = service_fn(|mut request: Request<Incoming>| {
         request.extensions_mut().insert(slot.clone());
-        handle(service.clone(), request, native_tls)
+        handle(service.clone(), request, native_tls, metrics)
     });
     let mut http = http1::Builder::new();
     http.keep_alive(false)
@@ -248,7 +282,9 @@ async fn handle(
     service: S3Service,
     request: Request<Incoming>,
     native_tls: bool,
+    metrics: Option<&metrics::Metrics>,
 ) -> Result<HttpResponse, Infallible> {
+    let observation = metrics.map(|metrics| metrics.start(request.method()));
     let head = request.method() == Method::HEAD;
     let result = match check_transport(&request, native_tls) {
         Ok(()) => service
@@ -262,7 +298,7 @@ async fn handle(
             }),
         Err(error) => Err(error),
     };
-    Ok(result.unwrap_or_else(|error| {
+    let response = result.unwrap_or_else(|error| {
         let mut response = error.to_http_response().unwrap_or_else(|_| {
             let mut response = HttpResponse::new(Body::empty());
             *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
@@ -272,5 +308,9 @@ async fn handle(
             *response.body_mut() = Body::empty();
         }
         response
-    }))
+    });
+    if let Some(observation) = observation {
+        observation.record(response.status());
+    }
+    Ok(response)
 }

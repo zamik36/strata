@@ -63,6 +63,10 @@ def check_invalid_config(binary, directory, port, env):
                                 b"AA==\n-----END CERTIFICATE-----\n")
     duplicate_key = directory / "duplicate.key"
     duplicate_key.write_bytes(key.read_bytes() * 2)
+    nested_chain = directory / "nested-chain.pem"
+    nested_chain.write_bytes(b"-----BEGIN CERTIFICATE-----\n" + cert.read_bytes())
+    nested_cr = directory / "nested-cr.pem"
+    nested_cr.write_bytes(b"\r".join(nested_chain.read_bytes().splitlines()) + b"\r")
 
     root = directory / "invalid-store"
     # An occupied address checks that configuration errors take priority over bind errors.
@@ -77,6 +81,8 @@ def check_invalid_config(binary, directory, port, env):
             (["--tls-cert", missing, "--tls-key", key], b"--tls-cert must be"),
             (["--tls-cert", malformed, "--tls-key", key], b"--tls-cert must be"),
             (["--tls-cert", malformed_chain, "--tls-key", key], b"--tls-cert must be"),
+            (["--tls-cert", nested_chain, "--tls-key", key], b"--tls-cert must be"),
+            (["--tls-cert", nested_cr, "--tls-key", key], b"--tls-cert must be"),
             (["--tls-cert", cert, "--tls-key", missing], b"--tls-key must be"),
             (["--tls-cert", cert, "--tls-key", malformed], b"--tls-key must be"),
             (["--tls-cert", cert, "--tls-key", duplicate_key], b"--tls-key must be"),
@@ -224,7 +230,11 @@ def exercise(binary, aws, openssl, directory):
     grants = directory / "bucket-keys.json"
     grants.write_text(json.dumps([{"access_key_id": reader_id, "secret_env": "STRATA_TEST_TLS_READER",
                                   "bucket": obj["Bucket"], "access": "read"}]), encoding="utf-8")
-    options = ["--tls-cert", directory / "server.pem", "--tls-key", directory / "server.key",
+    # Exercise a full chain with the CR line separators accepted by the PEM decoder.
+    chain = directory / "server-chain.pem"
+    chain_lines = (directory / "server.pem").read_bytes().splitlines() + ca.read_bytes().splitlines()
+    chain.write_bytes(b"\r".join(chain_lines) + b"\r")
+    options = ["--tls-cert", chain, "--tls-key", directory / "server.key",
                "--bucket-keys", grants]
     with running_server(binary, root, port, env, *options), ExitStack() as stack:
         sdk = stack.enter_context(closing(client()))

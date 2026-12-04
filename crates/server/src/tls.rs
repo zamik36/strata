@@ -42,9 +42,24 @@ fn read_pem<T: PemObject>(path: &Path) -> Option<Vec<T>> {
     if !path.metadata().ok()?.is_file() {
         return None;
     }
-    let mut file = File::open(path).ok()?.take(MAX_PEM_BYTES + 1);
-    let items = T::pem_reader_iter(&mut file)
+    let mut pem = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_PEM_BYTES + 1)
+        .read_to_end(&mut pem)
+        .ok()?;
+    if pem.len() as u64 > MAX_PEM_BYTES {
+        return None;
+    }
+
+    // The decoder can skip an unfinished block when it finds the next BEGIN.
+    // Every declared block in this operator-provided file must decode as T.
+    let declared = pem
+        .split(|byte| matches!(byte, b'\r' | b'\n'))
+        .filter(|line| line.starts_with(b"-----BEGIN "))
+        .count();
+    let items = T::pem_slice_iter(&pem)
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
-    (file.limit() > 0 && !items.is_empty()).then_some(items)
+    (declared == items.len() && !items.is_empty()).then_some(items)
 }
