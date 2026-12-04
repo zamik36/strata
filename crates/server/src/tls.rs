@@ -1,0 +1,50 @@
+//! Native TLS takes a PEM certificate chain (leaf first) and one unencrypted PEM key.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tokio_rustls::rustls::server::ParsedCertificate;
+
+const MAX_PEM_BYTES: u64 = 1024 * 1024;
+
+pub(super) struct Files {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+impl Files {
+    pub(super) fn load(self) -> Result<TlsAcceptor, &'static str> {
+        // Emit fixed diagnostics even when parsing fails on attacker-controlled bytes.
+        let cert_error = "--tls-cert must be a readable PEM certificate chain";
+        let key_error = "--tls-key must be a readable PEM file with one unencrypted private key";
+        let chain = read_pem::<CertificateDer<'static>>(&self.cert).ok_or(cert_error)?;
+        for cert in &chain {
+            ParsedCertificate::try_from(cert).map_err(|_| cert_error)?;
+        }
+        let mut keys = read_pem::<PrivateKeyDer<'static>>(&self.key).ok_or(key_error)?;
+        let key = keys.pop().filter(|_| keys.is_empty()).ok_or(key_error)?;
+
+        let mut config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .map_err(|_| "Invalid TLS private key or key does not match the leaf certificate")?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+}
+
+fn read_pem<T: PemObject>(path: &Path) -> Option<Vec<T>> {
+    if !path.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?.take(MAX_PEM_BYTES + 1);
+    let items = T::pem_reader_iter(&mut file)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    (file.limit() > 0 && !items.is_empty()).then_some(items)
+}

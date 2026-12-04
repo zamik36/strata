@@ -15,3 +15,4 @@ percent-encoding = "2"
 s3s = "=0.17.0"
 strata-store = { path = "../store" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = "0.26"

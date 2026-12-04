@@ -1,4 +1,5 @@
 mod gateway;
+mod tls;
 
 use std::convert::Infallible;
 use std::env;
@@ -20,11 +21,14 @@ use s3s::header::X_AMZ_CONTENT_SHA256;
 use s3s::service::S3Service;
 use s3s::{Body, HttpResponse, S3Error, S3ErrorCode, S3Result, s3_error};
 use strata_store::Store;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_rustls::TlsAcceptor;
 
-const USAGE: &str = "Usage: strata-server --data-dir DIR --listen 127.0.0.1:PORT";
+const USAGE: &str =
+    "Usage: strata-server --data-dir DIR --listen 127.0.0.1:PORT [--tls-cert PEM --tls-key PEM]";
 const MAX_CONNECTIONS: usize = 16;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -36,6 +40,7 @@ struct ConnectionSlot(Arc<OwnedSemaphorePermit>);
 struct Args {
     data_dir: PathBuf,
     listen: SocketAddr,
+    tls: Option<tls::Files>,
 }
 
 impl Args {
@@ -43,6 +48,8 @@ impl Args {
         let mut args = env::args_os().skip(1);
         let mut data_dir = None;
         let mut listen = None;
+        let mut cert = None;
+        let mut key = None;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => return Ok(None),
@@ -60,15 +67,31 @@ impl Args {
                         );
                     }
                 }
+                Some("--tls-cert") if cert.is_none() => {
+                    cert = Some(PathBuf::from(
+                        args.next().ok_or("--tls-cert requires a PEM path")?,
+                    ));
+                }
+                Some("--tls-key") if key.is_none() => {
+                    key = Some(PathBuf::from(
+                        args.next().ok_or("--tls-key requires a PEM path")?,
+                    ));
+                }
                 _ => return Err(USAGE),
             }
         }
         let data_dir = data_dir
             .filter(|path| !path.as_os_str().is_empty())
             .ok_or(USAGE)?;
+        let tls = match (cert, key) {
+            (None, None) => None,
+            (Some(cert), Some(key)) => Some(tls::Files { cert, key }),
+            _ => return Err("--tls-cert and --tls-key must be supplied together"),
+        };
         Ok(Some(Self {
             data_dir,
             listen: listen.ok_or(USAGE)?,
+            tls,
         }))
     }
 }
@@ -96,6 +119,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{USAGE}");
         return Ok(());
     };
+    let tls = args.tls.map(tls::Files::load).transpose()?;
     let auth = SimpleAuth::from_single(
         credential("AWS_ACCESS_KEY_ID")?,
         credential("AWS_SECRET_ACCESS_KEY")?,
@@ -104,11 +128,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(args.listen).await?;
     let service = gateway::service(store, auth);
     eprintln!("Strata S3 listening on {}", listener.local_addr()?);
-    serve(listener, service).await?;
+    serve(listener, service, tls).await?;
     Ok(())
 }
 
-async fn serve(listener: TcpListener, service: S3Service) -> io::Result<()> {
+async fn serve(
+    listener: TcpListener,
+    service: S3Service,
+    tls: Option<TlsAcceptor>,
+) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let permit = slots
@@ -118,28 +146,44 @@ async fn serve(listener: TcpListener, service: S3Service) -> io::Result<()> {
             .map_err(io::Error::other)?;
         let slot = ConnectionSlot(Arc::new(permit));
         let (socket, _) = listener.accept().await?;
+        let deadline = Instant::now() + CONNECTION_TIMEOUT;
         let service = service.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
-            let handler = service_fn(|mut request: Request<Incoming>| {
-                request.extensions_mut().insert(slot.clone());
-                handle(service.clone(), request)
-            });
-            let mut http = http1::Builder::new();
-            http.keep_alive(false)
-                .max_buf_size(16 * 1024)
-                .max_headers(64)
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_TIMEOUT);
-            let _ = timeout(
-                CONNECTION_TIMEOUT,
-                http.serve_connection(TokioIo::new(socket), handler),
-            )
+            let _ = timeout_at(deadline, async {
+                if let Some(acceptor) = tls {
+                    if let Ok(Ok(stream)) = timeout(HEADER_TIMEOUT, acceptor.accept(socket)).await {
+                        serve_http(stream, service, slot, true).await;
+                    }
+                } else {
+                    serve_http(socket, service, slot, false).await;
+                }
+            })
             .await;
         });
     }
 }
 
-fn check_transport(request: &Request<Incoming>) -> S3Result<()> {
+async fn serve_http(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    service: S3Service,
+    slot: ConnectionSlot,
+    native_tls: bool,
+) {
+    let handler = service_fn(|mut request: Request<Incoming>| {
+        request.extensions_mut().insert(slot.clone());
+        handle(service.clone(), request, native_tls)
+    });
+    let mut http = http1::Builder::new();
+    http.keep_alive(false)
+        .max_buf_size(16 * 1024)
+        .max_headers(64)
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT);
+    let _ = http.serve_connection(TokioIo::new(stream), handler).await;
+}
+
+fn check_transport(request: &Request<Incoming>, native_tls: bool) -> S3Result<()> {
     let authorization = request.headers().get_all(AUTHORIZATION);
     let mut values = authorization.iter();
     if !values
@@ -170,6 +214,10 @@ fn check_transport(request: &Request<Incoming>) -> S3Result<()> {
         .get(&X_AMZ_CONTENT_SHA256)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| s3_error!(InvalidRequest, "Missing or invalid x-amz-content-sha256"))?;
+    // The marker is part of the canonical request that s3s authenticates.
+    if native_tls && digest == "UNSIGNED-PAYLOAD" {
+        return Ok(());
+    }
     if digest.starts_with("STREAMING-") || digest == "UNSIGNED-PAYLOAD" {
         return Err(s3_error!(
             NotImplemented,
@@ -192,9 +240,10 @@ fn check_transport(request: &Request<Incoming>) -> S3Result<()> {
 async fn handle(
     service: S3Service,
     request: Request<Incoming>,
+    native_tls: bool,
 ) -> Result<HttpResponse, Infallible> {
     let head = request.method() == Method::HEAD;
-    let result = match check_transport(&request) {
+    let result = match check_transport(&request, native_tls) {
         Ok(()) => service
             .call(request.map(Body::from))
             .await

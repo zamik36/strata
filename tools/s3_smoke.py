@@ -25,9 +25,9 @@ from botocore.exceptions import ClientError
 
 
 @contextmanager
-def running_server(binary, root, port, env):
+def running_server(binary, root, port, env, *options):
     child = subprocess.Popen(
-        [binary, "--data-dir", root, "--listen", f"127.0.0.1:{port}"], env=env
+        [binary, "--data-dir", root, "--listen", f"127.0.0.1:{port}", *options], env=env
     )
     try:
         deadline = time.monotonic() + 15

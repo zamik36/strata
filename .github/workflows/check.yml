@@ -32,3 +32,6 @@ jobs:
       - run: python tools/s3_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }} --admin target/debug/strata-admin${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python tools/s3_listing_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python tools/s3_conditions_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Verify native HTTPS with a temporary CA
+        shell: bash
+        run: python tools/s3_tls_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
