@@ -10,7 +10,8 @@ use base64_simd::URL_SAFE_NO_PAD;
 use futures_util::{StreamExt, stream};
 use hyper::body::Bytes;
 use hyper::header::{
-    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderValue, IF_MATCH, IF_NONE_MATCH, RANGE,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderValue, IF_MATCH,
+    IF_NONE_MATCH, RANGE,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use s3s::access::{S3Access, S3AccessContext};
@@ -37,7 +38,9 @@ use strata_store::listing::{
     BucketPage, ListEntry, ListObjects, MAX_BUCKET_BYTES, MAX_BUCKETS_PER_LIST,
     MAX_BUCKETS_PER_PAGE, MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
 };
-use strata_store::{Error as StoreError, ObjectReader, PutCondition, Store};
+use strata_store::{
+    Error as StoreError, ObjectReader, PutCondition, Store, validate_content_encoding,
+};
 
 use crate::ConnectionSlot;
 use crate::access::BucketKeys;
@@ -82,7 +85,13 @@ impl S3Access for LocalProfile {
             return Err(S3ErrorCode::AccessDenied.into());
         }
         let operation_headers: &[&str] = match operation {
-            "PutObject" => &["content-type", "content-md5", "if-match", "if-none-match"],
+            "PutObject" => &[
+                "content-type",
+                "content-encoding",
+                "content-md5",
+                "if-match",
+                "if-none-match",
+            ],
             "GetObject" | "HeadObject" => &["range", "if-match", "if-none-match"],
             "CreateBucket" | "HeadBucket" | "DeleteBucket" | "DeleteObject" | "ListBuckets"
             | "ListObjectsV2" => &[],
@@ -130,6 +139,18 @@ impl S3Access for LocalProfile {
         }
 
         if operation == "PutObject" {
+            if headers
+                .get(&X_AMZ_CONTENT_SHA256)
+                .is_some_and(|value| value.as_bytes().starts_with(b"STREAMING-"))
+            {
+                return Err(s3_error!(
+                    NotImplemented,
+                    "AWS streaming uploads are unsupported"
+                ));
+            }
+            if let Some(value) = headers.get(CONTENT_ENCODING) {
+                validate_content_encoding(value.as_bytes()).map_err(store_error)?;
+            }
             let if_match = headers.get(IF_MATCH).map(|value| value.as_bytes());
             let if_none_match = headers.get(IF_NONE_MATCH).map(|value| value.as_bytes());
             // s3s also accepts unquoted tags and may parse a list as one strong tag.
@@ -381,7 +402,11 @@ impl S3 for Gateway {
                 }
             }
             let meta = upload
-                .finish(body.as_slice(), input.content_type.as_deref())
+                .finish_with_content_encoding(
+                    body.as_slice(),
+                    input.content_type.as_deref(),
+                    input.content_encoding.as_deref(),
+                )
                 .map_err(store_error)?;
             Ok(S3Response::new(PutObjectOutput {
                 e_tag: Some(ETag::Strong(meta.etag)),
@@ -414,12 +439,14 @@ impl S3 for Gateway {
         let content_length = Some((range.end - range.start) as i64);
         let e_tag = Some(ETag::Strong(reader.meta.etag.clone()));
         let content_type = reader.meta.content_type.clone();
+        let content_encoding = reader.content_encoding().map(str::to_owned);
         Ok(S3Response::new(GetObjectOutput {
             body: Some(download(reader, range, slot)),
             accept_ranges: Some("bytes".to_owned()),
             content_length,
             content_range,
             content_type,
+            content_encoding,
             e_tag,
             ..Default::default()
         }))
@@ -431,11 +458,10 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         let (store, slot) = self.storage(&request)?;
         let input = request.input;
-        let meta = blocking(slot, move || {
-            Ok(store
-                .get(&input.bucket, &input.key)
-                .map_err(store_error)?
-                .meta)
+        let (meta, content_encoding) = blocking(slot, move || {
+            let reader = store.get(&input.bucket, &input.key).map_err(store_error)?;
+            let content_encoding = reader.content_encoding().map(str::to_owned);
+            Ok((reader.meta, content_encoding))
         })
         .await?;
         check_read_conditions(
@@ -448,6 +474,7 @@ impl S3 for Gateway {
             accept_ranges: Some("bytes".to_owned()),
             content_length: Some((range.end - range.start) as i64),
             content_type: meta.content_type,
+            content_encoding,
             e_tag: Some(ETag::Strong(meta.etag)),
             ..Default::default()
         }))
@@ -823,6 +850,8 @@ fn store_error(error: StoreError) -> S3Error {
         StoreError::BucketUploadInProgress => S3ErrorCode::OperationAborted,
         StoreError::PreconditionFailed => S3ErrorCode::PreconditionFailed,
         StoreError::ConditionalRequestConflict => S3ErrorCode::ConditionalRequestConflict,
+        StoreError::InvalidContentEncoding => S3ErrorCode::InvalidArgument,
+        StoreError::AwsChunkedContentEncoding => S3ErrorCode::NotImplemented,
         _ => S3ErrorCode::InternalError,
     };
     S3Error::with_source(code, Box::new(error))

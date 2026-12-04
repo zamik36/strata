@@ -6,9 +6,9 @@ use crate::is_put_temp;
 use rusqlite::{OpenFlags, Statement};
 
 use super::{
-    CATALOG_FILE, Error, GENERATIONS_DIR, JOURNAL, SHM, WAL, check_kind, checked_root,
-    invalid_data, lock_existing_store, open_existing_catalog, open_file, optional_file,
-    require_dir, require_file, sync_dir, verify_generation, visit_catalog_objects,
+    CATALOG_FILE, Error, GENERATIONS_DIR, JOURNAL, SHM, WAL, check_catalog_version, check_kind,
+    checked_root, invalid_data, lock_existing_store, open_existing_catalog, open_file,
+    optional_file, require_dir, require_file, sync_dir, verify_generation, visit_catalog_objects,
 };
 
 /// Totals for eligible files in a dry run or files removed by a successful apply.
@@ -19,7 +19,7 @@ pub struct GcReport {
     pub bytes: u64,
 }
 
-/// Checks a closed v1 store and optionally removes unreachable internal files.
+/// Checks a closed store and optionally removes unreachable internal files.
 ///
 /// The existing writer lock covers validation and removal. The source must be
 /// operator-controlled, with all concurrent access honoring the store lock.
@@ -41,7 +41,8 @@ pub fn gc(source: &Path, apply: bool) -> Result<GcReport, Error> {
     let mut catalog = open_existing_catalog(&catalog_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     catalog.busy_timeout(Duration::ZERO)?;
     let snapshot = catalog.transaction()?;
-    visit_catalog_objects(&snapshot, |object| {
+    let version = check_catalog_version(&snapshot)?;
+    visit_catalog_objects(&snapshot, version, |object| {
         let mut input = open_file(&generations.join(object.file_name()))?;
         verify_generation(&object, &mut input)
     })?;

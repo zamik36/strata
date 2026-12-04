@@ -1,20 +1,23 @@
-//! Offline snapshot export, restore and garbage collection for version 1 stores.
+//! Offline snapshot export, restore and garbage collection for v1 and v2 stores.
 //!
 //! An input and the destination's parent are local, operator-controlled
 //! directories. Keep the snapshot unchanged during restore. Store writers
 //! and maintenance operations must respect `writer.lock`.
 //!
-//! # Snapshot v1
+//! # Snapshot versions
 //!
 //! A snapshot directory contains `catalog.sqlite3`, `generations/` and
-//! `manifest`. The catalog is the checkpointed v1 SQLite database. Generation
-//! names and contents use the store's on-disk format. The binary manifest
-//! starts with the four bytes `53 54 53 01` (hex), followed by the catalog's
+//! `manifest`. The catalog is the checkpointed SQLite database. Generation
+//! names and contents use the store's on-disk format. The binary manifest starts
+//! with `53 54 53 01` for catalog v1 or `53 54 53 02` for catalog v2 (hex),
+//! followed by the catalog's
 //! encoded byte length (u64 little-endian) and 32-byte unkeyed BLAKE3 digest.
 //! Each reachable generation has one record, in ascending byte order of its
 //! 16-byte ID. A record is the ID followed by the encoded byte length and
 //! BLAKE3 digest, in the same format as the catalog entry. The catalog defines
 //! the number of records. The manifest contains no paths.
+//! Restore reads either version without modifying the snapshot. Its destination
+//! retains the catalog version until first opened by [crate::Store::open].
 //!
 //! # Publication
 //!
@@ -36,15 +39,17 @@ use strata_generation::Generation;
 use tempfile::TempDir;
 
 use crate::{
-    APPLICATION_ID, CATALOG_FILE, Error, GENERATIONS_DIR, GenerationId, LOCK_FILE, SCHEMA_VERSION,
-    space::SpaceBudget, sync_dir,
+    ADD_CONTENT_ENCODING, APPLICATION_ID, CATALOG_FILE, Error, GENERATIONS_DIR, GenerationId,
+    LEGACY_SCHEMA_VERSION, LOCK_FILE, SCHEMA_VERSION, catalog_content_encoding, space::SpaceBudget,
+    sync_dir,
 };
 
 mod gc;
 pub use gc::{GcReport, gc};
 
 const MANIFEST: &str = "manifest";
-const MAGIC: [u8; 4] = *b"STS\x01";
+const LEGACY_MAGIC: [u8; 4] = *b"STS\x01";
+const MAGIC: [u8; 4] = *b"STS\x02";
 const WAL: &str = "catalog.sqlite3-wal";
 const SHM: &str = "catalog.sqlite3-shm";
 const JOURNAL: &str = "catalog.sqlite3-journal";
@@ -64,7 +69,7 @@ pub fn export(source: &Path, new_dest: &Path) -> Result<(), Error> {
     let input_generations = source.join(GENERATIONS_DIR);
     require_dir(&input_generations)?;
     let dest = resolve_destination(&source, new_dest)?;
-    checkpoint(&source)?;
+    let version = checkpoint(&source)?;
 
     let budget = SpaceBudget::new();
     let stage = stage_destination(&dest, Some(&budget))?;
@@ -78,14 +83,19 @@ pub fn export(source: &Path, new_dest: &Path) -> Result<(), Error> {
     )?;
     write_staged_file(&root.join(MANIFEST), Some(&budget), |file| {
         let mut manifest = BufWriter::new(file);
-        manifest.write_all(&MAGIC)?;
+        let magic = if version == LEGACY_SCHEMA_VERSION {
+            LEGACY_MAGIC
+        } else {
+            MAGIC
+        };
+        manifest.write_all(&magic)?;
         catalog_digest.write(&mut manifest)?;
 
         let output_generations = root.join(GENERATIONS_DIR);
         budget.with_metadata(root, || fs::create_dir(&output_generations))?;
         // SQLite can create WAL/SHM sidecars while reading the staging catalog.
         budget.with_metadata(root, || Ok(()))?;
-        visit_catalog(&catalog_path, |object| {
+        visit_catalog(&catalog_path, version, |object| {
             let name = object.file_name();
             let digest = copy_generation(
                 &object,
@@ -126,9 +136,11 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
     let input_generations = snapshot.join(GENERATIONS_DIR);
     require_dir(&input_generations)?;
     let mut manifest = BufReader::new(open_file(&snapshot.join(MANIFEST))?);
-    if read_array(&mut manifest)? != MAGIC {
-        return Err(invalid_data("unsupported snapshot manifest format"));
-    }
+    let version = match read_array(&mut manifest)? {
+        LEGACY_MAGIC => LEGACY_SCHEMA_VERSION,
+        MAGIC => SCHEMA_VERSION,
+        _ => return Err(invalid_data("unsupported snapshot manifest format")),
+    };
 
     let dest = resolve_destination(&snapshot, new_dest)?;
     let stage = stage_destination(&dest, None)?;
@@ -142,7 +154,7 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
 
     let output_generations = stage.path().join(GENERATIONS_DIR);
     fs::create_dir(&output_generations)?;
-    let mut objects = visit_catalog(&catalog_path, |object| {
+    let mut objects = visit_catalog(&catalog_path, version, |object| {
         if read_array(&mut manifest)? != object.id {
             return Err(invalid_data("manifest generation ID differs from catalog"));
         }
@@ -182,7 +194,7 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
     publish(stage, &dest, None)
 }
 
-fn checkpoint(root: &Path) -> Result<(), Error> {
+fn checkpoint(root: &Path) -> Result<i32, Error> {
     let path = root.join(CATALOG_FILE);
     require_file(&path)?;
     for name in [WAL, SHM, JOURNAL] {
@@ -191,7 +203,7 @@ fn checkpoint(root: &Path) -> Result<(), Error> {
     let catalog = open_existing_catalog(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     catalog.busy_timeout(Duration::ZERO)?;
     catalog.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    check_catalog_version(&catalog)?;
+    let version = check_catalog_version(&catalog)?;
     catalog.pragma_update(None, "synchronous", "FULL")?;
     let checkpoint: (i32, i32, i32) =
         catalog.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
@@ -208,7 +220,7 @@ fn checkpoint(root: &Path) -> Result<(), Error> {
     }
     catalog.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     catalog.close().map_err(|(_, error)| error)?;
-    Ok(())
+    Ok(version)
 }
 
 fn require_empty_wal(root: &Path) -> Result<(), Error> {
@@ -224,21 +236,24 @@ fn open_existing_catalog(path: &Path, flags: OpenFlags) -> Result<Connection, Er
     Ok(catalog)
 }
 
-fn check_catalog_version(catalog: &Connection) -> Result<(), Error> {
+fn check_catalog_version(catalog: &Connection) -> Result<i32, Error> {
     let id: i32 = catalog.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i32 = catalog.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if (id, version) != (APPLICATION_ID, SCHEMA_VERSION) {
+    if id != APPLICATION_ID || !matches!(version, LEGACY_SCHEMA_VERSION | SCHEMA_VERSION) {
         return Err(Error::IncompatibleCatalog);
     }
-    Ok(())
+    Ok(version)
 }
 
-fn check_catalog_schema(catalog: &Connection) -> Result<(), Error> {
+pub(super) fn check_catalog_schema(catalog: &Connection, version: i32) -> Result<(), Error> {
     // Generate the reference from the same SQL as Store::open. Ignore ASCII
     // whitespace differences, including line endings in different checkouts.
     const SCHEMA: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name";
     let reference = Connection::open_in_memory()?;
     reference.execute_batch(include_str!("schema.sql"))?;
+    if version == SCHEMA_VERSION {
+        reference.execute(ADD_CONTENT_ENCODING, [])?;
+    }
     let mut expected = reference.prepare(SCHEMA)?;
     let mut actual = catalog.prepare(SCHEMA)?;
     let mut expected = expected.query([])?;
@@ -287,10 +302,16 @@ impl Object {
 // Opening a WAL-mode database read-only may still create empty WAL/SHM files.
 fn visit_catalog(
     path: &Path,
+    version: i32,
     visit: impl FnMut(Object) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let catalog = open_existing_catalog(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let count = visit_catalog_objects(&catalog, visit)?;
+    if check_catalog_version(&catalog)? != version {
+        return Err(invalid_data(
+            "snapshot manifest version differs from catalog",
+        ));
+    }
+    let count = visit_catalog_objects(&catalog, version, visit)?;
     catalog.close().map_err(|(_, error)| error)?;
     let root = path.parent().expect("catalog in staging directory");
     require_empty_wal(root)?;
@@ -304,10 +325,10 @@ fn visit_catalog(
 
 fn visit_catalog_objects(
     catalog: &Connection,
+    version: i32,
     mut visit: impl FnMut(Object) -> Result<(), Error>,
 ) -> Result<u64, Error> {
-    check_catalog_version(catalog)?;
-    check_catalog_schema(catalog)?;
+    check_catalog_schema(catalog, version)?;
     let integrity: String =
         catalog.query_row("PRAGMA main.integrity_check(1)", [], |row| row.get(0))?;
     if integrity != "ok" {
@@ -331,13 +352,16 @@ fn visit_catalog_objects(
             check_utf8(row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?;
         }
 
-        let mut objects = catalog.prepare(
-            "SELECT key, content_type, generation, len, etag FROM objects ORDER BY generation",
-        )?;
+        let mut objects = catalog.prepare(if version == LEGACY_SCHEMA_VERSION {
+            "SELECT key, content_type, generation, len, etag, NULL FROM objects ORDER BY generation"
+        } else {
+            "SELECT key, content_type, generation, len, etag, content_encoding FROM objects ORDER BY generation"
+        })?;
         let mut objects = objects.query([])?;
         while let Some(row) = objects.next()? {
             check_utf8(row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?;
             catalog_text(row, 1)?;
+            catalog_content_encoding(row, 5)?;
             let len = row.get::<_, i64>(3)?;
             if !(0..=strata_generation::MAX_OBJECT_LEN as i64).contains(&len) {
                 return Err(invalid_data("catalog contains an invalid object length"));

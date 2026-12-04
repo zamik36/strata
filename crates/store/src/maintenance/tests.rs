@@ -254,7 +254,20 @@ fn restore_checks_manifest_contents_and_snapshot_inventory() {
             .to_string()
             .contains("trailing bytes")
     );
-    fs::write(snapshot.join(MANIFEST), original).unwrap();
+    fs::write(snapshot.join(MANIFEST), &original).unwrap();
+
+    let manifest_path = snapshot.join(MANIFEST);
+    let mut wrong_version = fs::read(&manifest_path).unwrap();
+    wrong_version[..MAGIC.len()].copy_from_slice(&LEGACY_MAGIC);
+    fs::write(&manifest_path, wrong_version).unwrap();
+    assert!(
+        restore(&snapshot, &dest)
+            .unwrap_err()
+            .to_string()
+            .contains("manifest version differs from catalog")
+    );
+    assert!(!dest.exists());
+    fs::write(&manifest_path, original).unwrap();
 
     fs::write(snapshot.join(WAL), []).unwrap();
     assert!(
@@ -321,7 +334,7 @@ fn restore_checks_generation_index_and_later_frame_even_with_matching_hash() {
 fn catalog_validation_applies_to_export_and_restore() {
     for (sql, expected) in [
         (
-            "PRAGMA user_version = 2",
+            "PRAGMA user_version = 3",
             "unsupported store catalog format",
         ),
         (
@@ -343,6 +356,22 @@ fn catalog_validation_applies_to_export_and_restore() {
         (
             "UPDATE objects SET content_type = CAST(x'ff' AS TEXT)",
             "utf-8",
+        ),
+        (
+            "UPDATE objects SET content_encoding = 'gzip; q=1'",
+            "invalid Content-Encoding",
+        ),
+        (
+            "UPDATE objects SET content_encoding = CAST(x'ff' AS TEXT)",
+            "invalid Content-Encoding",
+        ),
+        (
+            "UPDATE objects SET content_encoding = hex(zeroblob(129))",
+            "invalid Content-Encoding",
+        ),
+        (
+            "UPDATE objects SET content_encoding = 'gzip, AWS-CHUNKED'",
+            "Content-Encoding aws-chunked is unsupported",
         ),
         (
             "UPDATE objects SET key = x'ff'",

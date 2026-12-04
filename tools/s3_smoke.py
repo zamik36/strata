@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from contextlib import closing, contextmanager
 from http.client import HTTPConnection, parse_headers
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
+from zlib import crc32
 
 import boto3
 from botocore.auth import S3SigV4Auth
@@ -65,6 +67,42 @@ def read(client, obj, **params):
     response = client.get_object(**obj, **params)
     with response["Body"] as body:
         return response, body.read()
+
+
+def check_content_encoding(sdk, obj, payload, etag, encoding):
+    metadata = sdk.head_object(**obj)
+    assert (metadata["ContentLength"], metadata["ETag"]) == (len(payload), etag)
+    assert metadata.get("ContentEncoding") == encoding
+    response, data = read(sdk, obj)
+    assert response.get("ContentEncoding") == encoding and response["ETag"] == etag
+    assert data == payload
+    response, data = read(sdk, obj, Range="bytes=1-7")
+    assert response["ResponseMetadata"]["HTTPStatusCode"] == 206
+    assert response["ContentRange"] == f"bytes 1-7/{len(payload)}"
+    assert response.get("ContentEncoding") == encoding and response["ETag"] == etag
+    assert data == payload[1:8]
+
+
+def check_aws_chunked_rejected(endpoint, credentials, region, obj):
+    address = urlsplit(endpoint)
+    path = f"/{obj['Bucket']}/{obj['Key']}"
+    body = b"changed"
+    checksum = base64.b64encode(crc32(body).to_bytes(4, "big"))
+    wire = b"7\r\n" + body + b"\r\n0\r\nx-amz-checksum-crc32:" + checksum + b"\r\n\r\n"
+    request = AWSRequest(method="PUT", url=endpoint + path, data=wire, headers={
+        "Content-Encoding": "aws-chunked",
+        "Content-Length": str(len(wire)),
+        "X-Amz-Decoded-Content-Length": str(len(body)),
+        "X-Amz-Trailer": "x-amz-checksum-crc32",
+    })
+    request.context["checksum"] = {"request_algorithm": {"in": "trailer"}}
+    S3SigV4Auth(credentials, "s3", region).add_auth(request)
+    with closing(HTTPConnection(address.hostname, address.port, timeout=10)) as connection:
+        connection.request("PUT", path, body=wire, headers=dict(request.headers))
+        with connection.getresponse() as response:
+            payload = response.read()
+            assert response.status == 501, payload
+            assert ElementTree.fromstring(payload).findtext("Code") == "NotImplemented"
 
 
 def filesystem_bytes(root):
@@ -186,6 +224,9 @@ def exercise(binary, aws, admin, directory, profile):
     bucket = {"Bucket": obj["Bucket"]}
     payload = bytes(range(251)) * 3000
     etag = '"' + hashlib.md5(payload, usedforsecurity=False).hexdigest() + '"'
+    encoded_obj = {**bucket, "Key": "encoded"}
+    encoded = gzip.compress(payload, mtime=0)
+    encoded_etag = '"' + hashlib.md5(encoded, usedforsecurity=False).hexdigest() + '"'
     with running_server(binary, root, port, env):
         sdk.create_bucket(Bucket=obj["Bucket"])
         sdk.head_bucket(Bucket=obj["Bucket"])
@@ -202,6 +243,20 @@ def exercise(binary, aws, admin, directory, profile):
                      {400, 501})
         expect_error(lambda: sdk.put_object(**obj, Body=b"changed", IfNoneMatch="*"),
                      {400, 412, 501})
+        assert sdk.put_object(**encoded_obj, Body=payload, ContentEncoding="identity")["ETag"] == etag
+        check_content_encoding(sdk, encoded_obj, payload, etag, "identity")
+        assert sdk.put_object(**encoded_obj, Body=encoded, ContentEncoding="gzip")["ETag"] == encoded_etag
+        check_content_encoding(sdk, encoded_obj, encoded, encoded_etag, "gzip")
+        assert sdk.put_object(**encoded_obj, Body=encoded, ContentEncoding="gzip, identity",
+                              IfMatch=encoded_etag)["ETag"] == encoded_etag
+        for value in ("", "gzip; q=1", "gzip,,identity", "x" * 257):
+            expect_error(lambda: sdk.put_object(**encoded_obj, Body=b"changed", ContentEncoding=value),
+                         {400}, "InvalidArgument")
+        for value in ("aws-chunked", "gzip, AWS-CHUNKED"):
+            expect_error(lambda: sdk.put_object(**encoded_obj, Body=b"changed", ContentEncoding=value),
+                         {501}, "NotImplemented")
+        check_aws_chunked_rejected(endpoint, credentials, sdk.meta.region_name, encoded_obj)
+        check_content_encoding(sdk, encoded_obj, encoded, encoded_etag, "gzip, identity")
         check_delete_bucket_uploads(sdk, endpoint, credentials)
         if aws:
             upload = directory / "upload.bin"
@@ -233,8 +288,13 @@ def exercise(binary, aws, admin, directory, profile):
             recovered = sdk.head_object(**obj)
             assert (recovered["ETag"], recovered["ContentType"]) == (etag, metadata["ContentType"])
             assert read(sdk, obj, Range="bytes=262140-262155")[1] == payload[262140:262156]
+            check_content_encoding(sdk, encoded_obj, encoded, encoded_etag, "gzip, identity")
 
     with running_server(binary, root, port, env):
+        check_content_encoding(sdk, encoded_obj, encoded, encoded_etag, "gzip, identity")
+        assert sdk.put_object(**encoded_obj, Body=encoded)["ETag"] == encoded_etag
+        check_content_encoding(sdk, encoded_obj, encoded, encoded_etag, None)
+        sdk.delete_object(**encoded_obj)
         assert read(sdk, obj)[1] == payload
         for header, start, end in [
             ("bytes=262140-262155", 262140, 262156),
@@ -264,7 +324,7 @@ def exercise(binary, aws, admin, directory, profile):
         expect_error(lambda: sdk.put_object(**obj, Body=b"stale"), {404}, "NoSuchBucket")
         sdk.create_bucket(**bucket)
         expect_error(lambda: sdk.head_object(**obj), {404})
-    print("S3 smoke passed: signed object operations, Range, DeleteBucket, upload races and restarts")
+    print("S3 smoke passed: signed object operations, Range, Content-Encoding, DeleteBucket, upload races and restarts")
     if profile:
         from garage_baseline import BUCKET, corpus, describe, measure
 

@@ -418,7 +418,7 @@ fn catalog_identifiers_and_schema_are_checked_before_use() {
     store
         .catalog()
         .unwrap()
-        .pragma_update(None, "user_version", 2)
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
         .unwrap();
     drop(store);
     assert!(matches!(
@@ -442,6 +442,120 @@ fn catalog_identifiers_and_schema_are_checked_before_use() {
         .unwrap();
     drop(catalog);
     Store::open(dir.path()).unwrap().head_bucket("b").unwrap();
+    let catalog = Connection::open(dir.path().join(CATALOG_FILE)).unwrap();
+    catalog
+        .execute("CREATE TABLE unexpected (id INTEGER)", [])
+        .unwrap();
+    drop(catalog);
+    assert!(matches!(
+        Store::open(dir.path()),
+        Err(Error::IncompatibleCatalog)
+    ));
+}
+
+#[test]
+fn legacy_catalog_and_snapshot_survive_upgrade_on_a_copy() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source");
+    let snapshot = dir.path().join("snapshot");
+    let restored = dir.path().join("restored");
+    let generations = source.join(GENERATIONS_DIR);
+    fs::create_dir_all(&generations).unwrap();
+    File::create(source.join(LOCK_FILE)).unwrap();
+
+    let payload = b"existing v1 object";
+    let mut encoded = Vec::new();
+    let (len, id) = write_sealed_generation(&payload[..], &mut encoded).unwrap();
+    fs::write(
+        generations.join(format!("{:032x}.gen", u128::from_be_bytes(id))),
+        encoded,
+    )
+    .unwrap();
+    let etag = md5::compute(payload);
+    let catalog = Connection::open(source.join(CATALOG_FILE)).unwrap();
+    let mode: String = catalog
+        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    catalog.execute_batch(include_str!("schema.sql")).unwrap();
+    catalog
+        .pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    catalog
+        .pragma_update(None, "user_version", LEGACY_SCHEMA_VERSION)
+        .unwrap();
+    catalog
+        .execute("INSERT INTO buckets VALUES (?1)", [b"b"])
+        .unwrap();
+    catalog
+        .execute(
+            "INSERT INTO objects VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![b"b", b"k", id, len, etag.0, "text/plain"],
+        )
+        .unwrap();
+    drop(catalog);
+
+    maintenance::export(&source, &snapshot).unwrap();
+    let manifest = fs::read(snapshot.join("manifest")).unwrap();
+    assert!(manifest.starts_with(b"STS\x01"));
+    let snapshot_catalog = fs::read(snapshot.join(CATALOG_FILE)).unwrap();
+    maintenance::restore(&snapshot, &restored).unwrap();
+    #[cfg(unix)]
+    {
+        for name in [GENERATIONS_DIR, CATALOG_FILE] {
+            let path = restored.join(name);
+            let saved = restored.join(format!("{name}.saved"));
+            fs::rename(&path, &saved).unwrap();
+            std::os::unix::fs::symlink(&saved, &path).unwrap();
+            assert!(Store::open(&restored).is_err());
+            fs::remove_file(&path).unwrap();
+            fs::rename(saved, path).unwrap();
+        }
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::writer_child", "--ignored"])
+        .env("STRATA_STORE_TEST_ROOT", &restored)
+        .env("STRATA_STORE_TEST_MODE", "upgrade")
+        .env("STRATA_STORE_TEST_POINT", "catalog.before_upgrade_commit")
+        .env("STRATA_STORE_TEST_ACTION", "exit")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+
+    for path in [&source, &restored] {
+        let catalog = Connection::open_with_flags(
+            path.join(CATALOG_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let version: i32 = catalog
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, LEGACY_SCHEMA_VERSION);
+        assert!(
+            catalog
+                .prepare("SELECT content_encoding FROM objects")
+                .is_err()
+        );
+    }
+    let store = Store::open(&restored).unwrap();
+    let reader = store.get("b", "k").unwrap();
+    assert_eq!(reader.content_encoding(), None);
+    assert_eq!(reader.meta.content_type.as_deref(), Some("text/plain"));
+    assert_eq!(reader.meta.etag, format!("{etag:x}"));
+    assert_eq!(body(reader), payload);
+    let version: i32 = store
+        .catalog()
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(fs::read(snapshot.join("manifest")).unwrap(), manifest);
+    assert_eq!(
+        fs::read(snapshot.join(CATALOG_FILE)).unwrap(),
+        snapshot_catalog
+    );
+    assert_eq!(fs::read_dir(snapshot).unwrap().count(), 3);
 }
 
 #[cfg(target_os = "linux")]
@@ -551,6 +665,9 @@ fn writer_child() {
             );
         }
         "locked" => assert!(matches!(Store::open(root), Err(Error::AlreadyOpen))),
+        "upgrade" => {
+            Store::open(root).unwrap();
+        }
         "partial" => {
             struct ExitOnRead;
 

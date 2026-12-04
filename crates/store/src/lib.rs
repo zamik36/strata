@@ -7,14 +7,20 @@
 //! `generations/` directory. Do not remove or replace the lock file while
 //! accessing the store. Only one open store may hold the exclusive OS lock.
 //!
-//! Catalog version 1 has SQLite application ID `0x53545241` and user version
-//! `1`. Its schema is in `schema.sql`. Bucket names and object keys are exact
+//! Catalog versions 1 and 2 have SQLite application ID `0x53545241` and user
+//! versions `1` and `2`. `schema.sql` defines v1. V2 adds optional HTTP
+//! Content-Encoding metadata to each object. Bucket names and object keys are exact
 //! UTF-8 bytes stored as BLOBs. Each object row refers to a 16-byte
 //! generation ID. The lowercase hex ID followed by `.gen` is the basename of
 //! a [strata-generation] file. The ETag column stores the raw 16-byte MD5 of
-//! the plaintext. The generation format limits each object to 4 GiB. Opening
+//! the input bytes. The generation format limits each object to 4 GiB. Opening
 //! rejects unknown catalog IDs or schema versions, and GET rejects unsupported
 //! generation headers or indexes.
+//!
+//! Opening v1 adds the nullable column and sets the version in one SQLite
+//! transaction under the writer lock. To retain a v1 rollback copy, export
+//! the closed v1 store and restore to a fresh directory, then open that copy.
+//! A v1 binary rejects the resulting v2 catalog.
 //!
 //! PUT creates a fresh file exclusively, streams the generation, synchronizes
 //! the file and its directory, and commits the catalog reference in SQLite
@@ -41,7 +47,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::types::{Type, ValueRef};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use strata_generation::{Generation, write_sealed_generation};
 use tempfile::{NamedTempFile, TempPath};
 
@@ -54,7 +61,9 @@ pub use conditional::{CreateUpload, PutCondition};
 use conditional::{DeleteWatches, PublicationCondition};
 
 const APPLICATION_ID: i32 = 0x5354_5241;
-const SCHEMA_VERSION: i32 = 1;
+const LEGACY_SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
+const ADD_CONTENT_ENCODING: &str = "ALTER TABLE objects ADD COLUMN content_encoding TEXT";
 const CATALOG_FILE: &str = "catalog.sqlite3";
 const LOCK_FILE: &str = "writer.lock";
 const GENERATIONS_DIR: &str = "generations";
@@ -103,6 +112,8 @@ pub enum Error {
     ConditionalRequestConflict,
     AlreadyOpen,
     IncompatibleCatalog,
+    InvalidContentEncoding,
+    AwsChunkedContentEncoding,
     Io(io::Error),
     Sqlite(rusqlite::Error),
 }
@@ -121,6 +132,10 @@ impl fmt::Display for Error {
             }
             Self::AlreadyOpen => f.write_str("store writer lock is held"),
             Self::IncompatibleCatalog => f.write_str("unsupported store catalog format"),
+            Self::InvalidContentEncoding => f.write_str("invalid Content-Encoding"),
+            Self::AwsChunkedContentEncoding => {
+                f.write_str("Content-Encoding aws-chunked is unsupported")
+            }
             Self::Io(error) => write!(f, "store I/O: {error}"),
             Self::Sqlite(error) => write!(f, "store catalog: {error}"),
         }
@@ -161,6 +176,7 @@ pub struct ObjectMeta {
 /// An open generation, independent of subsequent PUT or DELETE calls.
 pub struct ObjectReader {
     pub meta: ObjectMeta,
+    content_encoding: Option<String>,
     generation: Generation<File>,
 }
 
@@ -173,6 +189,11 @@ impl fmt::Debug for ObjectReader {
 }
 
 impl ObjectReader {
+    /// Returns the optional HTTP content codings recorded with this generation.
+    pub fn content_encoding(&self) -> Option<&str> {
+        self.content_encoding.as_deref()
+    }
+
     /// Copies the given half-open plaintext byte range.
     ///
     /// An invalid range returns an error. On read or write failure, the
@@ -242,8 +263,19 @@ pub struct PutUpload {
 impl PutUpload {
     /// Publishes the body under the bucket, key and condition fixed at registration.
     pub fn finish(self, input: impl Read, content_type: Option<&str>) -> Result<ObjectMeta, Error> {
+        self.finish_with_content_encoding(input, content_type, None)
+    }
+
+    /// Publishes an object with optional validated HTTP Content-Encoding metadata.
+    /// The input bytes and ETag are independent of this metadata.
+    pub fn finish_with_content_encoding(
+        self,
+        input: impl Read,
+        content_type: Option<&str>,
+        content_encoding: Option<&str>,
+    ) -> Result<ObjectMeta, Error> {
         self.store
-            .put_inner(self.put, &self.key, input, content_type)
+            .put_inner(self.put, &self.key, input, content_type, content_encoding)
     }
 }
 
@@ -334,7 +366,7 @@ impl Store {
         content_type: Option<&str>,
     ) -> Result<ObjectMeta, Error> {
         let put = self.register_put(bucket, key, None)?;
-        self.put_inner(put, key, input, content_type)
+        self.put_inner(put, key, input, content_type, None)
     }
 
     /// Streams a new generation and publishes it only if `condition` holds
@@ -350,7 +382,7 @@ impl Store {
         condition: PutCondition<'_>,
     ) -> Result<ObjectMeta, Error> {
         let put = self.register_put(bucket, key, Some(condition))?;
-        self.put_inner(put, key, input, content_type)
+        self.put_inner(put, key, input, content_type, None)
     }
 
     /// Starts observing committed deletes before receiving a create-only upload.
@@ -410,7 +442,11 @@ impl Store {
         key: &str,
         input: impl Read,
         content_type: Option<&str>,
+        content_encoding: Option<&str>,
     ) -> Result<ObjectMeta, Error> {
+        if let Some(value) = content_encoding {
+            validate_content_encoding(value.as_bytes())?;
+        }
         let bucket = put.active.bucket.as_ref();
         let mut file = self.space.with_metadata(&self.generations, || {
             tempfile::Builder::new()
@@ -432,17 +468,19 @@ impl Store {
 
         let publish = |catalog: &Connection| -> Result<(), Error> {
             catalog.execute(
-                "INSERT INTO objects (bucket, key, generation, len, etag, content_type)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO objects (bucket, key, generation, len, etag, content_type, content_encoding)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(bucket, key) DO UPDATE SET generation = excluded.generation,
-                 len = excluded.len, etag = excluded.etag, content_type = excluded.content_type",
+                 len = excluded.len, etag = excluded.etag, content_type = excluded.content_type,
+                 content_encoding = excluded.content_encoding",
                 params![
                     bucket.as_bytes(),
                     key.as_bytes(),
                     id,
                     len,
                     etag.0,
-                    content_type
+                    content_type,
+                    content_encoding
                 ],
             )?;
             Ok(())
@@ -478,11 +516,11 @@ impl Store {
 
     /// Opens the currently published generation.
     pub fn get(&self, bucket: &str, key: &str) -> Result<ObjectReader, Error> {
-        let (id, len, etag, content_type) = {
+        let (id, len, etag, content_type, content_encoding) = {
             let catalog = self.catalog()?;
             let object = catalog
                 .query_row(
-                    "SELECT generation, len, etag, content_type FROM objects
+                    "SELECT generation, len, etag, content_type, content_encoding FROM objects
                      WHERE bucket = ?1 AND key = ?2",
                     params![bucket.as_bytes(), key.as_bytes()],
                     |row| {
@@ -491,6 +529,7 @@ impl Store {
                             row.get::<_, u64>(1)?,
                             row.get::<_, [u8; 16]>(2)?,
                             row.get::<_, Option<String>>(3)?,
+                            catalog_content_encoding(row, 4)?.map(str::to_owned),
                         ))
                     },
                 )
@@ -545,7 +584,11 @@ impl Store {
             etag: format!("{:x}", md5::Digest(etag)),
             content_type,
         };
-        Ok(ObjectReader { meta, generation })
+        Ok(ObjectReader {
+            meta,
+            content_encoding,
+            generation,
+        })
     }
 
     /// Removes the catalog reference. A missing key in an existing bucket
@@ -590,6 +633,47 @@ impl Store {
     }
 }
 
+/// Checks a Content-Encoding field value up to 256 bytes. A single field can
+/// contain comma-separated HTTP tokens with optional space or tab around them.
+/// Empty entries and the AWS transport coding are rejected.
+pub fn validate_content_encoding(value: &[u8]) -> Result<&str, Error> {
+    if value.len() > 256 {
+        return Err(Error::InvalidContentEncoding);
+    }
+    let value = std::str::from_utf8(value).map_err(|_| Error::InvalidContentEncoding)?;
+    for coding in value.split(',') {
+        let coding = coding.trim_matches([' ', '\t']);
+        if coding.is_empty()
+            || !coding
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return Err(Error::InvalidContentEncoding);
+        }
+        if coding.eq_ignore_ascii_case("aws-chunked") {
+            return Err(Error::AwsChunkedContentEncoding);
+        }
+    }
+    Ok(value)
+}
+
+fn catalog_content_encoding<'a>(
+    row: &'a rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<&'a str>> {
+    match row.get_ref(column)? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Text(value) => validate_content_encoding(value).map(Some).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
+        }),
+        value => Err(rusqlite::Error::InvalidColumnType(
+            column,
+            "content_encoding".to_owned(),
+            value.data_type(),
+        )),
+    }
+}
+
 fn is_put_temp(name: &str) -> bool {
     name.strip_prefix(".put-").is_some_and(|suffix| {
         suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -615,18 +699,14 @@ fn remove_interrupted_uploads(dir: &Path) -> io::Result<()> {
 }
 
 fn open_catalog(path: &Path, generations: &Path) -> Result<Connection, Error> {
-    let mut catalog = Connection::open(path)?;
+    let mut catalog =
+        Connection::open_with_flags(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     let application_id: i32 = catalog.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i32 = catalog.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let initialize = match (application_id, version) {
-        (APPLICATION_ID, SCHEMA_VERSION) => {
-            if !fs::metadata(generations)?.is_dir() {
-                return Err(Error::IncompatibleCatalog);
-            }
-            catalog.prepare("SELECT name FROM buckets LIMIT 0")?;
-            catalog.prepare(
-                "SELECT bucket, key, generation, len, etag, content_type FROM objects LIMIT 0",
-            )?;
+        (APPLICATION_ID, LEGACY_SCHEMA_VERSION | SCHEMA_VERSION) => {
+            maintenance::require_dir(generations)?;
+            maintenance::check_catalog_schema(&catalog, version)?;
             false
         }
         (0, 0) => {
@@ -638,6 +718,7 @@ fn open_catalog(path: &Path, generations: &Path) -> Result<Connection, Error> {
                 return Err(Error::IncompatibleCatalog);
             }
             ensure_dir(generations)?;
+            maintenance::require_dir(generations)?;
             if fs::read_dir(generations)?.next().transpose()?.is_some() {
                 return Err(Error::IncompatibleCatalog);
             }
@@ -658,11 +739,15 @@ fn open_catalog(path: &Path, generations: &Path) -> Result<Connection, Error> {
         );
     }
 
-    if initialize {
+    if initialize || version == LEGACY_SCHEMA_VERSION {
         let transaction = catalog.transaction()?;
-        transaction.execute_batch(include_str!("schema.sql"))?;
-        transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+        if initialize {
+            transaction.execute_batch(include_str!("schema.sql"))?;
+            transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+        }
+        transaction.execute(ADD_CONTENT_ENCODING, [])?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        storage_boundary!("catalog.before_upgrade_commit");
         transaction.commit()?;
     }
     Ok(catalog)
