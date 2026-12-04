@@ -1,3 +1,4 @@
+mod access;
 mod gateway;
 mod tls;
 
@@ -16,7 +17,6 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use s3s::auth::SimpleAuth;
 use s3s::header::X_AMZ_CONTENT_SHA256;
 use s3s::service::S3Service;
 use s3s::{Body, HttpResponse, S3Error, S3ErrorCode, S3Result, s3_error};
@@ -27,8 +27,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 
-const USAGE: &str =
-    "Usage: strata-server --data-dir DIR --listen 127.0.0.1:PORT [--tls-cert PEM --tls-key PEM]";
+const USAGE: &str = "Usage: strata-server --data-dir DIR --listen 127.0.0.1:PORT \
+    [--tls-cert PEM --tls-key PEM] [--bucket-keys FILE]";
 const MAX_CONNECTIONS: usize = 16;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -41,6 +41,7 @@ struct Args {
     data_dir: PathBuf,
     listen: SocketAddr,
     tls: Option<tls::Files>,
+    bucket_keys: Option<PathBuf>,
 }
 
 impl Args {
@@ -50,6 +51,7 @@ impl Args {
         let mut listen = None;
         let mut cert = None;
         let mut key = None;
+        let mut bucket_keys = None;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => return Ok(None),
@@ -77,6 +79,9 @@ impl Args {
                         args.next().ok_or("--tls-key requires a PEM path")?,
                     ));
                 }
+                Some("--bucket-keys") if bucket_keys.is_none() => {
+                    bucket_keys = Some(PathBuf::from(args.next().ok_or(USAGE)?));
+                }
                 _ => return Err(USAGE),
             }
         }
@@ -92,6 +97,7 @@ impl Args {
             data_dir,
             listen: listen.ok_or(USAGE)?,
             tls,
+            bucket_keys,
         }))
     }
 }
@@ -120,13 +126,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let tls = args.tls.map(tls::Files::load).transpose()?;
-    let auth = SimpleAuth::from_single(
+    let (auth, keys) = access::BucketKeys::load(
         credential("AWS_ACCESS_KEY_ID")?,
         credential("AWS_SECRET_ACCESS_KEY")?,
-    );
+        args.bucket_keys.as_deref(),
+    )?;
     let store = tokio::task::spawn_blocking(move || Store::open(&args.data_dir)).await??;
     let listener = TcpListener::bind(args.listen).await?;
-    let service = gateway::service(store, auth);
+    let service = gateway::service(store, auth, keys);
     eprintln!("Strata S3 listening on {}", listener.local_addr()?);
     serve(listener, service, tls).await?;
     Ok(())

@@ -199,7 +199,8 @@ def exercise(binary, aws, openssl, directory):
     for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"):
         env.pop(name, None)
 
-    def client(url=endpoint, trust=ca, secret=credentials.secret_key, sign_payload=None):
+    def client(url=endpoint, trust=ca, secret=credentials.secret_key, sign_payload=None,
+               access_key=credentials.access_key):
         s3 = {"addressing_style": "path"}
         if sign_payload is not None:
             s3["payload_signing_enabled"] = sign_payload
@@ -209,7 +210,7 @@ def exercise(binary, aws, openssl, directory):
                           read_timeout=10, retries={"total_max_attempts": 1},
                           request_checksum_calculation="when_required",
                           response_checksum_validation="when_required"),
-            aws_access_key_id=credentials.access_key, aws_secret_access_key=secret,
+            aws_access_key_id=access_key, aws_secret_access_key=secret,
         )
 
     check_invalid_config(binary, directory, port, env)
@@ -218,7 +219,13 @@ def exercise(binary, aws, openssl, directory):
     bucket = {"Bucket": obj["Bucket"]}
     payload = bytes(range(251)) * 3000
     expected_range = f"bytes 262140-262155/{len(payload)}"
-    options = ["--tls-cert", directory / "server.pem", "--tls-key", directory / "server.key"]
+    reader_id = "tls-reader"
+    env["STRATA_TEST_TLS_READER"] = secrets.token_urlsafe(32)
+    grants = directory / "bucket-keys.json"
+    grants.write_text(json.dumps([{"access_key_id": reader_id, "secret_env": "STRATA_TEST_TLS_READER",
+                                  "bucket": obj["Bucket"], "access": "read"}]), encoding="utf-8")
+    options = ["--tls-cert", directory / "server.pem", "--tls-key", directory / "server.key",
+               "--bucket-keys", grants]
     with running_server(binary, root, port, env, *options), ExitStack() as stack:
         sdk = stack.enter_context(closing(client()))
         unsigned = stack.enter_context(closing(client(sign_payload=False)))
@@ -250,6 +257,11 @@ def exercise(binary, aws, openssl, directory):
         unsigned.put_object(**obj, Body=payload)
         assert read(sdk, obj)[1] == payload
         assert digests == [UNSIGNED.encode(), EMPTY_SHA256.encode()], digests
+        reader_credentials = Credentials(reader_id, env["STRATA_TEST_TLS_READER"])
+        with closing(client(access_key=reader_id, secret=reader_credentials.secret_key)) as reader:
+            assert read(reader, obj)[1] == payload
+        status, code = unsigned_put(endpoint, reader_credentials, obj, {"Content-Length": "0"}, ca=ca)
+        assert (status, code) == (403, "AccessDenied")
         expect_error(lambda: bad_signature.put_object(**obj, Body=b"changed"),
                      {403}, "SignatureDoesNotMatch")
         wrong_md5 = base64.b64encode(bytes(16)).decode("ascii")

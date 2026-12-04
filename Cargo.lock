@@ -1383,6 +1383,8 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "s3s",
+ "serde",
+ "serde_json",
  "strata-store",
  "tokio",
  "tokio-rustls",

@@ -1,4 +1,4 @@
-//! Path-style S3 over local HTTP, using header SigV4 and a single credential.
+//! Path-style S3 using header SigV4 and exact bucket grants.
 //! Complete PUT bodies are verified before publication. Downloads keep
 //! one immutable generation open and read it only as the client consumes it.
 
@@ -34,12 +34,13 @@ use s3s::{
     s3_error,
 };
 use strata_store::listing::{
-    ListEntry, ListObjects, MAX_BUCKET_BYTES, MAX_BUCKETS_PER_LIST, MAX_BUCKETS_PER_PAGE,
-    MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
+    BucketPage, ListEntry, ListObjects, MAX_BUCKET_BYTES, MAX_BUCKETS_PER_LIST,
+    MAX_BUCKETS_PER_PAGE, MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
 };
 use strata_store::{Error as StoreError, ObjectReader, PutCondition, Store};
 
 use crate::ConnectionSlot;
+use crate::access::BucketKeys;
 
 pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: u64 = 256 * 1024;
@@ -47,7 +48,7 @@ const REGION: &str = "us-east-1";
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-pub(crate) fn service(store: Store, auth: SimpleAuth) -> S3Service {
+pub(crate) fn service(store: Store, auth: SimpleAuth, keys: BucketKeys) -> S3Service {
     let mut config = S3Config::default();
     config.xml_max_body_size = MAX_REQUEST_BYTES;
     config.put_object_max_size = Some(MAX_REQUEST_BYTES as u64);
@@ -55,23 +56,31 @@ pub(crate) fn service(store: Store, auth: SimpleAuth) -> S3Service {
     config.sig_v4_allowed_services = vec!["s3".to_owned()];
     config.allow_presigned_url = false;
     config.allow_post_signature = false;
-    let mut builder = S3ServiceBuilder::new(Gateway(Arc::new(store)));
+    let keys = Arc::new(keys);
+    let mut builder = S3ServiceBuilder::new(Gateway {
+        store: Arc::new(store),
+        keys: keys.clone(),
+    });
     builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(config))));
     builder.set_auth(auth);
-    builder.set_access(LocalProfile);
+    builder.set_access(LocalProfile(keys));
     builder.build()
 }
 
-struct LocalProfile;
+struct LocalProfile(Arc<BucketKeys>);
 
 #[async_trait]
 impl S3Access for LocalProfile {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
-        if cx.credentials().is_none() {
+        let credentials = cx.credentials().ok_or(S3ErrorCode::AccessDenied)?;
+        let operation = cx.s3_op().name();
+        if self
+            .0
+            .grant(&credentials.access_key)?
+            .is_some_and(|grant| !grant.permits(operation, cx.s3_path()))
+        {
             return Err(S3ErrorCode::AccessDenied.into());
         }
-
-        let operation = cx.s3_op().name();
         let operation_headers: &[&str] = match operation {
             "PutObject" => &["content-type", "content-md5", "if-match", "if-none-match"],
             "GetObject" | "HeadObject" => &["range", "if-match", "if-none-match"],
@@ -252,7 +261,10 @@ fn check_list_objects_query(query: &str) -> S3Result<()> {
     Ok(())
 }
 
-struct Gateway(Arc<Store>);
+struct Gateway {
+    store: Arc<Store>,
+    keys: Arc<BucketKeys>,
+}
 
 #[async_trait]
 impl S3 for Gateway {
@@ -308,8 +320,9 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<ListBucketsOutput>> {
         let (store, slot) = self.storage(&request)?;
         let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
+        let keys = self.keys.clone();
         blocking(slot, move || {
-            list_buckets_output(&store, request.input, &credentials).map(S3Response::new)
+            list_buckets_output(&store, request.input, &credentials, &keys).map(S3Response::new)
         })
         .await
     }
@@ -458,6 +471,7 @@ fn list_buckets_output(
     store: &Store,
     input: ListBucketsInput,
     credentials: &Credentials,
+    keys: &BucketKeys,
 ) -> S3Result<ListBucketsOutput> {
     let limit = input.max_buckets.unwrap_or(MAX_BUCKETS_PER_LIST as i32);
     let limit = usize::try_from(limit)
@@ -504,9 +518,31 @@ fn list_buckets_output(
                 })
         })
         .transpose()?;
-    let page = store
-        .list_buckets_page(prefix, after.as_deref(), limit)
-        .map_err(store_error)?;
+    let page = if let Some(grant) = keys.grant(&credentials.access_key)? {
+        // A single-bucket grant cannot issue a multi-page cursor.
+        if after.is_some() {
+            return Err(s3_error!(
+                InvalidArgument,
+                "Invalid continuation token for this listing"
+            ));
+        }
+        let mut names = Vec::new();
+        if grant.bucket.starts_with(prefix) {
+            match store.head_bucket(&grant.bucket) {
+                Ok(()) => names.push(grant.bucket.clone()),
+                Err(StoreError::NoSuchBucket) => {}
+                Err(error) => return Err(store_error(error)),
+            }
+        }
+        BucketPage {
+            names,
+            next_after: None,
+        }
+    } else {
+        store
+            .list_buckets_page(prefix, after.as_deref(), limit)
+            .map_err(store_error)?
+    };
     let buckets = page
         .names
         .into_iter()
@@ -527,7 +563,7 @@ fn list_buckets_output(
         continuation_token: page.next_after.map(|name| encode_list_token(&name, &scope)),
         owner: Some(Owner {
             id: Some(
-                blake3::hash(credentials.access_key.as_bytes())
+                blake3::hash(keys.admin_id().as_bytes())
                     .to_hex()
                     .to_string(),
             ),
@@ -762,7 +798,7 @@ impl Gateway {
             .extensions
             .get::<ConnectionSlot>()
             .ok_or(S3ErrorCode::InternalError)?;
-        Ok((Arc::clone(&self.0), slot.clone()))
+        Ok((Arc::clone(&self.store), slot.clone()))
     }
 }
 
