@@ -101,6 +101,7 @@ pub fn write_sealed_generation(
     let mut index = Vec::new();
     let mut logical_len = 0;
     let mut stored_len = 0u64;
+    let mut encoder = strata_frame::FrameEncoder::default();
 
     while logical_len < MAX_OBJECT_LEN {
         let len = fill_slot(&mut input, &mut slot)?;
@@ -108,7 +109,7 @@ pub fn write_sealed_generation(
             break;
         }
 
-        let frame = strata_frame::encode(&slot[..len]).map_err(|error| match error {
+        let frame = encoder.encode(&slot[..len]).map_err(|error| match error {
             strata_frame::Error::Compression(source) => source,
             error => io::Error::other(error),
         })?;

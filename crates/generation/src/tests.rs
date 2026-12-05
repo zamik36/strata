@@ -113,6 +113,53 @@ fn version_1_can_be_read_without_a_generation_id() {
 }
 
 #[test]
+fn mixed_frames_match_independent_encoding_and_read_in_both_versions() {
+    let mut input = vec![b'a'; 2 * SLOT_LEN + 8192];
+    let mut state = 42u64;
+    for chunk in input[SLOT_LEN..2 * SLOT_LEN].as_chunks_mut::<8>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *chunk = state.to_le_bytes();
+    }
+    input[2 * SLOT_LEN..].fill(b'b');
+    let len = input.len() as u64;
+
+    let mut legacy = Vec::new();
+    let mut ends = Vec::new();
+    let mut index = Vec::new();
+    for (chunk, codec) in input.chunks(SLOT_LEN).zip([1, 0, 1]) {
+        let frame = strata_frame::encode(chunk).unwrap();
+        assert_eq!(frame[4], codec);
+        legacy.extend_from_slice(&frame);
+        let end = legacy.len() as u64;
+        ends.push(end);
+        index.extend_from_slice(&end.to_le_bytes());
+        index.extend_from_slice(blake3::hash(&frame).as_bytes());
+    }
+
+    let sealed = write(&input);
+    assert_eq!(&sealed[..legacy.len()], &legacy);
+    assert_eq!(&sealed[legacy.len()..sealed.len() - FOOTER_V2_LEN], &index);
+    append_v1_metadata(&mut legacy, ends, len);
+
+    for (stored, has_id) in [(legacy, false), (sealed, true)] {
+        let mut generation = Generation::open(Cursor::new(stored)).unwrap();
+        assert_eq!(generation.id().is_some(), has_id);
+        assert_eq!(generation.len(), len);
+        for range in [
+            0..len,
+            SLOT_LEN_U64 - 7..SLOT_LEN_U64 + 11,
+            2 * SLOT_LEN_U64 - 7..2 * SLOT_LEN_U64 + 11,
+        ] {
+            let mut result = Vec::new();
+            generation.copy_range(range.clone(), &mut result).unwrap();
+            assert_eq!(result, input[range.start as usize..range.end as usize]);
+        }
+    }
+}
+
+#[test]
 fn short_input_reads_fill_slots() {
     struct ShortReads<'a> {
         remaining: &'a [u8],

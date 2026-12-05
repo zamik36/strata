@@ -25,6 +25,7 @@
 
 use std::{fmt, io};
 
+use zstd::bulk::Compressor;
 use zstd::zstd_safe::{self, CParameter};
 
 const WINDOW_LOG: u32 = 18;
@@ -78,16 +79,49 @@ impl std::error::Error for Error {
 /// Returns [`Error::InputTooLarge`] for oversized input or [`Error::Compression`]
 /// if the Zstandard encoder fails.
 pub fn encode(input: &[u8]) -> Result<Vec<u8>, Error> {
+    encode_frame(input, None)
+}
+
+/// Encodes successive independent frames with a Zstandard context shared
+/// within one object. Create a new encoder for each object.
+///
+/// The context is allocated on the first compression attempt. Each frame can
+/// be decoded on its own without a dictionary or earlier frames.
+#[derive(Default)]
+pub struct FrameEncoder {
+    compressor: Option<Compressor<'static>>,
+}
+
+impl FrameEncoder {
+    /// Encodes one complete frame.
+    ///
+    /// # Errors
+    ///
+    /// See [`encode()`].
+    pub fn encode(&mut self, input: &[u8]) -> Result<Vec<u8>, Error> {
+        encode_frame(input, Some(&mut self.compressor))
+    }
+}
+
+fn encode_frame(
+    input: &[u8],
+    reusable: Option<&mut Option<Compressor<'static>>>,
+) -> Result<Vec<u8>, Error> {
     if input.len() > MAX_PLAINTEXT_LEN {
         return Err(Error::InputTooLarge);
     }
 
     let compressed_budget = (input.len() * 7 / 8).saturating_sub(FRAME_OVERHEAD);
     if compressed_budget > 0 {
-        let mut compressor = zstd::bulk::Compressor::new(1).map_err(Error::Compression)?;
-        compressor
-            .set_parameter(CParameter::WindowLog(WINDOW_LOG))
-            .map_err(Error::Compression)?;
+        let mut fresh;
+        let compressor = match reusable {
+            Some(Some(compressor)) => compressor,
+            Some(slot) => slot.insert(new_compressor()?),
+            None => {
+                fresh = new_compressor()?;
+                &mut fresh
+            }
+        };
         let compressed = compressor.compress(input).map_err(Error::Compression)?;
         if compressed.len() <= compressed_budget {
             return Ok(assemble(ZSTD, input.len(), &compressed));
@@ -95,6 +129,14 @@ pub fn encode(input: &[u8]) -> Result<Vec<u8>, Error> {
     }
 
     Ok(assemble(RAW, input.len(), input))
+}
+
+fn new_compressor() -> Result<Compressor<'static>, Error> {
+    let mut compressor = Compressor::new(1).map_err(Error::Compression)?;
+    compressor
+        .set_parameter(CParameter::WindowLog(WINDOW_LOG))
+        .map_err(Error::Compression)?;
+    Ok(compressor)
 }
 
 /// Decodes exactly one complete frame and verifies its BLAKE3 digest.

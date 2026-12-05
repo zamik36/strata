@@ -47,6 +47,31 @@ fn zstd_round_trip_and_savings() {
 }
 
 #[test]
+fn reused_context_preserves_independent_frames() {
+    let mut encoder = FrameEncoder::default();
+    assert_eq!(encoder.encode(b"").unwrap(), encode(b"").unwrap());
+    assert!(encoder.compressor.is_none());
+
+    let full = vec![b'a'; MAX_PLAINTEXT_LEN];
+    let tail = [b'b'; 8192];
+    for (input, codec) in [
+        (full.as_slice(), ZSTD),
+        (b"raw".as_slice(), RAW),
+        (&tail, ZSTD),
+        (b"", RAW),
+    ] {
+        let frame = encoder.encode(input).unwrap();
+        assert_eq!(frame, encode(input).unwrap());
+        assert_eq!(frame[4], codec);
+        assert_eq!(decode(&frame).unwrap(), input);
+        if codec == ZSTD {
+            let payload = &frame[HEADER_LEN..frame.len() - blake3::OUT_LEN];
+            assert_eq!(zstd::bulk::decompress(payload, input.len()).unwrap(), input);
+        }
+    }
+}
+
+#[test]
 fn rejects_truncated_frames_and_detects_corruption() {
     for frame in [encode(b"raw").unwrap(), encode(&[b'x'; 512]).unwrap()] {
         for end in 0..frame.len() {
