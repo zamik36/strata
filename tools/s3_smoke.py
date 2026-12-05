@@ -69,18 +69,34 @@ def read(client, obj, **params):
         return response, body.read()
 
 
-def check_content_encoding(sdk, obj, payload, etag, encoding):
+def check_object(sdk, obj, payload, etag, encoding):
     metadata = sdk.head_object(**obj)
     assert (metadata["ContentLength"], metadata["ETag"]) == (len(payload), etag)
     assert metadata.get("ContentEncoding") == encoding
+    modified = metadata["LastModified"]
+    assert modified.microsecond == 0 and modified.utcoffset().total_seconds() == 0
     response, data = read(sdk, obj)
     assert response.get("ContentEncoding") == encoding and response["ETag"] == etag
+    assert response["LastModified"] == modified
     assert data == payload
     response, data = read(sdk, obj, Range="bytes=1-7")
     assert response["ResponseMetadata"]["HTTPStatusCode"] == 206
     assert response["ContentRange"] == f"bytes 1-7/{len(payload)}"
     assert response.get("ContentEncoding") == encoding and response["ETag"] == etag
+    assert response["LastModified"] == modified
     assert data == payload[1:8]
+    matches = sdk.list_objects_v2(Bucket=obj["Bucket"], Prefix=obj["Key"])["Contents"]
+    listed = next(entry for entry in matches if entry["Key"] == obj["Key"])
+    assert (listed["LastModified"], listed["ETag"], listed["Size"]) == (modified, etag, len(payload))
+    return modified
+
+
+def change_generation_mtimes(root):
+    for path in (root / "generations").glob("*.gen"):
+        previous = path.stat()
+        newer = previous.st_mtime_ns + 86_400_000_000_000
+        os.utime(path, ns=(previous.st_atime_ns, newer))
+        assert path.stat().st_mtime_ns > previous.st_mtime_ns
 
 
 def check_aws_chunked_rejected(endpoint, credentials, region, obj):
@@ -243,10 +259,12 @@ def exercise(binary, aws, admin, directory, profile):
                      {400, 501})
         expect_error(lambda: sdk.put_object(**obj, Body=b"changed", IfNoneMatch="*"),
                      {400, 412, 501})
+        modified = check_object(sdk, obj, payload, etag, None)
+        assert modified == metadata["LastModified"]
         assert sdk.put_object(**encoded_obj, Body=payload, ContentEncoding="identity")["ETag"] == etag
-        check_content_encoding(sdk, encoded_obj, payload, etag, "identity")
+        check_object(sdk, encoded_obj, payload, etag, "identity")
         assert sdk.put_object(**encoded_obj, Body=encoded, ContentEncoding="gzip")["ETag"] == encoded_etag
-        check_content_encoding(sdk, encoded_obj, encoded, encoded_etag, "gzip")
+        check_object(sdk, encoded_obj, encoded, encoded_etag, "gzip")
         assert sdk.put_object(**encoded_obj, Body=encoded, ContentEncoding="gzip, identity",
                               IfMatch=encoded_etag)["ETag"] == encoded_etag
         for value in ("", "gzip; q=1", "gzip,,identity", "x" * 257):
@@ -256,7 +274,7 @@ def exercise(binary, aws, admin, directory, profile):
             expect_error(lambda: sdk.put_object(**encoded_obj, Body=b"changed", ContentEncoding=value),
                          {501}, "NotImplemented")
         check_aws_chunked_rejected(endpoint, credentials, sdk.meta.region_name, encoded_obj)
-        check_content_encoding(sdk, encoded_obj, encoded, encoded_etag, "gzip, identity")
+        encoded_modified = check_object(sdk, encoded_obj, encoded, encoded_etag, "gzip, identity")
         check_delete_bucket_uploads(sdk, endpoint, credentials)
         if aws:
             upload = directory / "upload.bin"
@@ -280,20 +298,29 @@ def exercise(binary, aws, admin, directory, profile):
                                      env=env, capture_output=True, timeout=30)
             assert missing.returncode != 0 and b"(NoSuchBucket)" in missing.stderr, missing
 
+    change_generation_mtimes(root)
     if admin:
         snapshot, restored = directory / "snapshot", directory / "restored"
         subprocess.run([admin, "export", root, snapshot], check=True, timeout=30)
+        change_generation_mtimes(snapshot)
         subprocess.run([admin, "restore", snapshot, restored], check=True, timeout=30)
+        change_generation_mtimes(restored)
         with running_server(binary, restored, port, env):
             recovered = sdk.head_object(**obj)
             assert (recovered["ETag"], recovered["ContentType"]) == (etag, metadata["ContentType"])
             assert read(sdk, obj, Range="bytes=262140-262155")[1] == payload[262140:262156]
-            check_content_encoding(sdk, encoded_obj, encoded, encoded_etag, "gzip, identity")
+            assert check_object(sdk, obj, payload, etag, None) == modified
+            assert check_object(
+                sdk, encoded_obj, encoded, encoded_etag, "gzip, identity"
+            ) == encoded_modified
 
     with running_server(binary, root, port, env):
-        check_content_encoding(sdk, encoded_obj, encoded, encoded_etag, "gzip, identity")
+        assert check_object(sdk, obj, payload, etag, None) == modified
+        assert check_object(
+            sdk, encoded_obj, encoded, encoded_etag, "gzip, identity"
+        ) == encoded_modified
         assert sdk.put_object(**encoded_obj, Body=encoded)["ETag"] == encoded_etag
-        check_content_encoding(sdk, encoded_obj, encoded, encoded_etag, None)
+        check_object(sdk, encoded_obj, encoded, encoded_etag, None)
         sdk.delete_object(**encoded_obj)
         assert read(sdk, obj)[1] == payload
         for header, start, end in [
@@ -324,7 +351,7 @@ def exercise(binary, aws, admin, directory, profile):
         expect_error(lambda: sdk.put_object(**obj, Body=b"stale"), {404}, "NoSuchBucket")
         sdk.create_bucket(**bucket)
         expect_error(lambda: sdk.head_object(**obj), {404})
-    print("S3 smoke passed: signed object operations, Range, Content-Encoding, DeleteBucket, upload races and restarts")
+    print("S3 smoke passed: signed object operations, Range, Content-Encoding, LastModified, DeleteBucket, upload races and restarts")
     if profile:
         from garage_baseline import BUCKET, corpus, describe, measure
 

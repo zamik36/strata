@@ -440,6 +440,7 @@ impl S3 for Gateway {
         let e_tag = Some(ETag::Strong(reader.meta.etag.clone()));
         let content_type = reader.meta.content_type.clone();
         let content_encoding = reader.content_encoding().map(str::to_owned);
+        let last_modified = Some(reader.meta.last_modified.into());
         Ok(S3Response::new(GetObjectOutput {
             body: Some(download(reader, range, slot)),
             accept_ranges: Some("bytes".to_owned()),
@@ -448,6 +449,7 @@ impl S3 for Gateway {
             content_type,
             content_encoding,
             e_tag,
+            last_modified,
             ..Default::default()
         }))
     }
@@ -476,6 +478,7 @@ impl S3 for Gateway {
             content_type: meta.content_type,
             content_encoding,
             e_tag: Some(ETag::Strong(meta.etag)),
+            last_modified: Some(meta.last_modified.into()),
             ..Default::default()
         }))
     }

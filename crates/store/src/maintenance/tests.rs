@@ -1,7 +1,11 @@
 use std::io::{Cursor, SeekFrom};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
-use crate::Store;
+use crate::{
+    Store,
+    tests::{LEGACY_PAYLOAD, write_legacy_store},
+};
 
 const CATALOG_DIGEST_OFFSET: usize = MAGIC.len();
 const GENERATION_ID_OFFSET: usize = CATALOG_DIGEST_OFFSET + 8 + blake3::OUT_LEN;
@@ -50,6 +54,113 @@ fn update_manifest_digest(snapshot: &Path, file: &Path, offset: usize) {
     }
     .write(&mut manifest)
     .unwrap();
+}
+
+fn change_generation_mtime(path: &Path, time: SystemTime) {
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+#[test]
+fn export_of_closed_legacy_store_records_source_mtime() {
+    for version in [LEGACY_SCHEMA_VERSION, CONTENT_ENCODING_SCHEMA_VERSION] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let source_file = write_legacy_store(&source, version);
+        let original = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+        let newer = original + Duration::from_secs(100);
+        change_generation_mtime(&source_file, original);
+        let catalog_before = fs::read(source.join(CATALOG_FILE)).unwrap();
+
+        let snapshot = dir.path().join("snapshot");
+        export(&source, &snapshot).unwrap();
+        assert_eq!(fs::read(source.join(CATALOG_FILE)).unwrap(), catalog_before);
+        assert_eq!(
+            fs::metadata(source_file).unwrap().modified().unwrap(),
+            original
+        );
+        assert_eq!(&fs::read(snapshot.join(MANIFEST)).unwrap()[..4], &MAGIC);
+        change_generation_mtime(&generation(&snapshot), newer);
+
+        let restored = dir.path().join("restored");
+        restore(&snapshot, &restored).unwrap();
+        change_generation_mtime(&generation(&restored), newer);
+        let reader = Store::open(&restored).unwrap().get("b", "k").unwrap();
+        assert_eq!(reader.meta.last_modified, original);
+        assert_eq!(
+            reader.content_encoding(),
+            (version == CONTENT_ENCODING_SCHEMA_VERSION).then_some("identity")
+        );
+    }
+}
+
+#[test]
+fn historical_snapshots_keep_the_time_visible_in_the_snapshot() {
+    for (version, magic) in [
+        (LEGACY_SCHEMA_VERSION, LEGACY_MAGIC),
+        (CONTENT_ENCODING_SCHEMA_VERSION, CONTENT_ENCODING_MAGIC),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let snapshot = dir.path().join("snapshot");
+        let source_file = write_legacy_store(&source, version);
+        let catalog = fs::read(source.join(CATALOG_FILE)).unwrap();
+        let encoded = fs::read(&source_file).unwrap();
+        let file_name = source_file.file_name().unwrap();
+        let snapshot_file = snapshot.join(GENERATIONS_DIR).join(file_name);
+        fs::create_dir_all(snapshot.join(GENERATIONS_DIR)).unwrap();
+        fs::write(snapshot.join(CATALOG_FILE), &catalog).unwrap();
+        fs::write(&snapshot_file, &encoded).unwrap();
+        let observed = UNIX_EPOCH + Duration::from_secs(1_234_567_891);
+        let observed_with_fraction = observed + Duration::from_millis(750);
+        change_generation_mtime(&snapshot_file, observed_with_fraction);
+
+        // Historical exports recorded only the length and digest of each file.
+        let mut manifest = magic.to_vec();
+        let append_digest = |data: &[u8], manifest: &mut Vec<u8>| {
+            FileDigest {
+                len: data.len() as u64,
+                hash: *blake3::hash(data).as_bytes(),
+            }
+            .write(manifest)
+            .unwrap();
+        };
+        append_digest(&catalog, &mut manifest);
+        let id = u128::from_str_radix(file_name.to_str().unwrap().trim_end_matches(".gen"), 16)
+            .unwrap()
+            .to_be_bytes();
+        manifest.extend(id);
+        append_digest(&encoded, &mut manifest);
+        fs::write(snapshot.join(MANIFEST), &manifest).unwrap();
+
+        let restored = dir.path().join("restored");
+        restore(&snapshot, &restored).unwrap();
+        change_generation_mtime(&generation(&restored), observed + Duration::from_secs(100));
+        let store = Store::open(&restored).unwrap();
+        let mut reader = store.get("b", "k").unwrap();
+        assert_eq!(reader.meta.last_modified, observed);
+        assert_eq!(
+            reader.content_encoding(),
+            (version == CONTENT_ENCODING_SCHEMA_VERSION).then_some("identity")
+        );
+        let mut plaintext = Vec::new();
+        reader
+            .copy_range(0..reader.meta.len, &mut plaintext)
+            .unwrap();
+        assert_eq!(plaintext, LEGACY_PAYLOAD);
+        assert_eq!(fs::read(snapshot.join(MANIFEST)).unwrap(), manifest);
+        assert_eq!(fs::read(snapshot.join(CATALOG_FILE)).unwrap(), catalog);
+        assert_eq!(fs::read(&snapshot_file).unwrap(), encoded);
+        assert_eq!(
+            fs::metadata(snapshot_file).unwrap().modified().unwrap(),
+            observed_with_fraction
+        );
+        assert_eq!(fs::read_dir(snapshot).unwrap().count(), 3);
+    }
 }
 
 #[test]
@@ -210,7 +321,7 @@ fn export_preserves_source_reserve_on_tmpfs() {
 #[test]
 fn restore_checks_manifest_contents_and_snapshot_inventory() {
     for (offset, expected) in [
-        (3, "unsupported snapshot manifest format"),
+        (0, "unsupported snapshot manifest format"),
         (CATALOG_DIGEST_OFFSET, "snapshot size mismatch"),
         (CATALOG_DIGEST_OFFSET + 8, "snapshot hash mismatch"),
         (
@@ -334,7 +445,7 @@ fn restore_checks_generation_index_and_later_frame_even_with_matching_hash() {
 fn catalog_validation_applies_to_export_and_restore() {
     for (sql, expected) in [
         (
-            "PRAGMA user_version = 3",
+            "PRAGMA user_version = 4",
             "unsupported store catalog format",
         ),
         (

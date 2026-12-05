@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use rusqlite::{OptionalExtension, Row, params};
 
-use crate::{Error, GenerationId, Store, require_bucket};
+use crate::{Error, Store, catalog_last_modified, require_bucket};
 
 pub const MAX_OBJECTS_PER_PAGE: usize = 1_000;
 pub const MAX_BUCKETS_PER_LIST: usize = 1_000;
@@ -15,7 +15,7 @@ pub const MAX_KEY_BYTES: usize = 1_024;
 pub const MAX_BUCKET_BYTES: usize = 63;
 const SEEK_BUCKETS: &str = "SELECT name FROM buckets
     WHERE name >= ?1 AND name < ?2 ORDER BY name LIMIT ?3";
-const SEEK_OBJECT: &str = "SELECT key, generation, len, etag FROM objects
+const SEEK_OBJECT: &str = "SELECT key, len, etag, last_modified FROM objects
     WHERE bucket = ?1 AND key >= ?2 AND key < ?3 ORDER BY key LIMIT 1";
 
 pub struct BucketPage {
@@ -50,15 +50,14 @@ pub struct ListedObject {
     pub len: u64,
     /// Lowercase MD5 hex without quotes.
     pub etag: String,
-    /// Modification time of the published generation file. A restore that
-    /// rewrites that file can change this value.
+    /// Catalog timestamp of the visible generation at whole-second precision.
     pub last_modified: SystemTime,
 }
 
 struct CatalogObject {
-    generation: GenerationId,
     len: u64,
     etag: [u8; 16],
+    last_modified: SystemTime,
 }
 
 impl Store {
@@ -144,9 +143,9 @@ impl Store {
                     .query_row(params![bucket.as_bytes(), lower, upper], |row| {
                         let key = read_name(row, MAX_KEY_BYTES)?;
                         let object = CatalogObject {
-                            generation: row.get(1)?,
-                            len: row.get(2)?,
-                            etag: row.get(3)?,
+                            len: row.get(1)?,
+                            etag: row.get(2)?,
+                            last_modified: catalog_last_modified(row, 3)?,
                         };
                         Ok((key, object))
                     })
@@ -178,23 +177,18 @@ impl Store {
             }
         }
 
-        // The generation is immutable and stays on disk while the store is
-        // open. Read only the returned objects' timestamps outside the lock.
         let entries = selected
             .into_iter()
             .map(|(key, object)| match object {
-                Some(object) => Ok(ListEntry::Object(ListedObject {
+                Some(object) => ListEntry::Object(ListedObject {
                     key,
                     len: object.len,
                     etag: format!("{:x}", md5::Digest(object.etag)),
-                    last_modified: self
-                        .generation_path(object.generation)
-                        .metadata()?
-                        .modified()?,
-                })),
-                None => Ok(ListEntry::CommonPrefix(key)),
+                    last_modified: object.last_modified,
+                }),
+                None => ListEntry::CommonPrefix(key),
             })
-            .collect::<Result<_, Error>>()?;
+            .collect();
         Ok(ObjectPage {
             entries,
             next_after,
@@ -272,8 +266,7 @@ mod tests {
                      VALUES (?1, ?2, ?3, 0, zeroblob(16))",
                     )
                     .unwrap();
-                // Grouped entries come from the catalog even if no generation
-                // files are accessible. Only returned objects need a timestamp.
+                // Listing needs only the catalog, including for grouped entries.
                 for id in 0..20_000_u128 {
                     let key = format!("p/0000/{id:05}");
                     insert

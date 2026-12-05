@@ -7,9 +7,11 @@
 //! `generations/` directory. Do not remove or replace the lock file while
 //! accessing the store. Only one open store may hold the exclusive OS lock.
 //!
-//! Catalog versions 1 and 2 have SQLite application ID `0x53545241` and user
-//! versions `1` and `2`. `schema.sql` defines v1. V2 adds optional HTTP
-//! Content-Encoding metadata to each object. Bucket names and object keys are exact
+//! Catalog versions 1 through 3 have SQLite application ID `0x53545241` and
+//! matching user versions. `schema.sql` defines v1. V2 adds optional HTTP
+//! Content-Encoding metadata to each object. V3 adds `last_modified`, a
+//! non-null signed integer of whole seconds since the Unix epoch (UTC years
+//! 0001 through 9999). Bucket names and object keys are exact
 //! UTF-8 bytes stored as BLOBs. Each object row refers to a 16-byte
 //! generation ID. The lowercase hex ID followed by `.gen` is the basename of
 //! a [strata-generation] file. The ETag column stores the raw 16-byte MD5 of
@@ -17,15 +19,15 @@
 //! rejects unknown catalog IDs or schema versions, and GET rejects unsupported
 //! generation headers or indexes.
 //!
-//! Opening v1 adds the nullable column and sets the version in one SQLite
-//! transaction under the writer lock. To retain a v1 rollback copy, export
-//! the closed v1 store and restore to a fresh directory, then open that copy.
-//! A v1 binary rejects the resulting v2 catalog.
+//! Opening v1 or v2 adds the missing columns, records the observable
+//! generation file mtimes rounded down to whole seconds, and sets the version
+//! in one SQLite transaction under the writer lock. Older binaries reject v3.
 //!
 //! PUT creates a fresh file exclusively, streams the generation, synchronizes
 //! the file and its directory, and commits the catalog reference in SQLite
 //! WAL mode with synchronous=FULL. The reference is what makes the file visible
-//! to GET. DELETE commits the removal of the reference. Offline collection
+//! to GET. The same catalog write records the wall clock at publication to
+//! whole-second precision. DELETE commits the removal of the reference. Offline collection
 //! reclaims replaced and deleted generations and files left by failed PUTs.
 //! A failed PUT before commit leaves the old reference intact. A failure
 //! during commit or loss of the response can leave the request outcome unknown.
@@ -46,6 +48,7 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -62,13 +65,23 @@ use conditional::{DeleteWatches, PublicationCondition};
 
 const APPLICATION_ID: i32 = 0x5354_5241;
 const LEGACY_SCHEMA_VERSION: i32 = 1;
-const SCHEMA_VERSION: i32 = 2;
+const CONTENT_ENCODING_SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const ADD_CONTENT_ENCODING: &str = "ALTER TABLE objects ADD COLUMN content_encoding TEXT";
+// SQLite requires a default when adding a NOT NULL column to an existing table.
+// The migration fills every row and all PUTs set this column explicitly.
+const ADD_LAST_MODIFIED: &str = "ALTER TABLE objects ADD COLUMN last_modified INTEGER NOT NULL
+    DEFAULT 0 CHECK (last_modified BETWEEN -62135596800 AND 253402300799)";
+const LAST_MODIFIED_SECONDS: std::ops::RangeInclusive<i64> = -62_135_596_800..=253_402_300_799;
 const CATALOG_FILE: &str = "catalog.sqlite3";
 const LOCK_FILE: &str = "writer.lock";
 const GENERATIONS_DIR: &str = "generations";
 
 type GenerationId = [u8; 16];
+
+fn generation_file_name(id: GenerationId) -> String {
+    format!("{:032x}.gen", u128::from_be_bytes(id))
+}
 
 #[derive(Debug)]
 struct WriterLock(File);
@@ -171,6 +184,8 @@ pub struct ObjectMeta {
     /// Lowercase MD5 hex without quotes.
     pub etag: String,
     pub content_type: Option<String>,
+    /// Publication wall time at whole-second precision, or the migrated legacy mtime.
+    pub last_modified: SystemTime,
 }
 
 /// An open generation, independent of subsequent PUT or DELETE calls.
@@ -466,13 +481,15 @@ impl Store {
         storage_boundary!("put.file_sync");
         file.as_file().sync_all()?;
 
-        let publish = |catalog: &Connection| -> Result<(), Error> {
+        let publish = |catalog: &Connection| -> Result<SystemTime, Error> {
+            let seconds = unix_seconds(SystemTime::now())?;
+            let last_modified = last_modified_time(seconds)?;
             catalog.execute(
-                "INSERT INTO objects (bucket, key, generation, len, etag, content_type, content_encoding)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO objects (bucket, key, generation, len, etag, content_type, content_encoding, last_modified)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(bucket, key) DO UPDATE SET generation = excluded.generation,
                  len = excluded.len, etag = excluded.etag, content_type = excluded.content_type,
-                 content_encoding = excluded.content_encoding",
+                 content_encoding = excluded.content_encoding, last_modified = excluded.last_modified",
                 params![
                     bucket.as_bytes(),
                     key.as_bytes(),
@@ -480,47 +497,50 @@ impl Store {
                     len,
                     etag.0,
                     content_type,
-                    content_encoding
+                    content_encoding,
+                    seconds
                 ],
             )?;
-            Ok(())
+            Ok(last_modified)
         };
 
         // Finish filesystem staging before acquiring the catalog for publication.
         let generation = self.persist_generation(file, id)?;
-        if let Some(condition) = &put.condition {
+        let last_modified = if let Some(condition) = &put.condition {
             let mut unpublished = TempPath::try_from_path(generation)?;
             self.sync_generation_dir()?;
             let mut catalog = self.catalog()?;
             let tx = catalog.transaction_with_behavior(TransactionBehavior::Immediate)?;
             condition.check(&tx, bucket, key)?;
-            publish(&tx)?;
+            let last_modified = publish(&tx)?;
             storage_boundary!("put.before_commit");
             // A commit error can be ambiguous. GC reconciles retained files with the catalog.
             unpublished.disable_cleanup(true);
             tx.commit()?;
+            last_modified
         } else {
             self.sync_generation_dir()?;
             let catalog = self.catalog()?;
             storage_boundary!("put.before_commit");
-            publish(&catalog)?;
-        }
+            publish(&catalog)?
+        };
 
         storage_boundary!("put.after_commit");
         Ok(ObjectMeta {
             len,
             etag: format!("{etag:x}"),
             content_type: content_type.map(str::to_owned),
+            last_modified,
         })
     }
 
     /// Opens the currently published generation.
     pub fn get(&self, bucket: &str, key: &str) -> Result<ObjectReader, Error> {
-        let (id, len, etag, content_type, content_encoding) = {
+        let (id, len, etag, content_type, content_encoding, last_modified) = {
             let catalog = self.catalog()?;
             let object = catalog
                 .query_row(
-                    "SELECT generation, len, etag, content_type, content_encoding FROM objects
+                    "SELECT generation, len, etag, content_type, content_encoding, last_modified FROM objects
                      WHERE bucket = ?1 AND key = ?2",
                     params![bucket.as_bytes(), key.as_bytes()],
                     |row| {
@@ -530,6 +550,7 @@ impl Store {
                             row.get::<_, [u8; 16]>(2)?,
                             row.get::<_, Option<String>>(3)?,
                             catalog_content_encoding(row, 4)?.map(str::to_owned),
+                            catalog_last_modified(row, 5)?,
                         ))
                     },
                 )
@@ -583,6 +604,7 @@ impl Store {
             len,
             etag: format!("{:x}", md5::Digest(etag)),
             content_type,
+            last_modified,
         };
         Ok(ObjectReader {
             meta,
@@ -615,8 +637,7 @@ impl Store {
     }
 
     fn generation_path(&self, id: GenerationId) -> PathBuf {
-        self.generations
-            .join(format!("{:032x}.gen", u128::from_be_bytes(id)))
+        self.generations.join(generation_file_name(id))
     }
 
     fn persist_generation(&self, file: NamedTempFile, id: GenerationId) -> Result<PathBuf, Error> {
@@ -674,6 +695,46 @@ fn catalog_content_encoding<'a>(
     }
 }
 
+fn unix_seconds(time: SystemTime) -> io::Result<i64> {
+    let seconds = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i128::from(duration.as_secs()),
+        Err(error) => {
+            let duration = error.duration();
+            -i128::from(duration.as_secs()) - i128::from(duration.subsec_nanos() != 0)
+        }
+    };
+    i64::try_from(seconds)
+        .ok()
+        .filter(|seconds| LAST_MODIFIED_SECONDS.contains(seconds))
+        .ok_or_else(invalid_last_modified)
+}
+
+fn last_modified_time(seconds: i64) -> io::Result<SystemTime> {
+    if !LAST_MODIFIED_SECONDS.contains(&seconds) {
+        return Err(invalid_last_modified());
+    }
+    let duration = Duration::from_secs(seconds.unsigned_abs());
+    if seconds < 0 {
+        UNIX_EPOCH.checked_sub(duration)
+    } else {
+        UNIX_EPOCH.checked_add(duration)
+    }
+    .ok_or_else(invalid_last_modified)
+}
+
+fn invalid_last_modified() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid Last-Modified timestamp",
+    )
+}
+
+fn catalog_last_modified(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<SystemTime> {
+    last_modified_time(row.get(column)?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, Type::Integer, Box::new(error))
+    })
+}
+
 fn is_put_temp(name: &str) -> bool {
     name.strip_prefix(".put-").is_some_and(|suffix| {
         suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -704,7 +765,7 @@ fn open_catalog(path: &Path, generations: &Path) -> Result<Connection, Error> {
     let application_id: i32 = catalog.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i32 = catalog.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let initialize = match (application_id, version) {
-        (APPLICATION_ID, LEGACY_SCHEMA_VERSION | SCHEMA_VERSION) => {
+        (APPLICATION_ID, LEGACY_SCHEMA_VERSION..=SCHEMA_VERSION) => {
             maintenance::require_dir(generations)?;
             maintenance::check_catalog_schema(&catalog, version)?;
             false
@@ -739,18 +800,47 @@ fn open_catalog(path: &Path, generations: &Path) -> Result<Connection, Error> {
         );
     }
 
-    if initialize || version == LEGACY_SCHEMA_VERSION {
+    if version < SCHEMA_VERSION {
         let transaction = catalog.transaction()?;
         if initialize {
             transaction.execute_batch(include_str!("schema.sql"))?;
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
         }
-        transaction.execute(ADD_CONTENT_ENCODING, [])?;
+        if version < CONTENT_ENCODING_SCHEMA_VERSION {
+            transaction.execute(ADD_CONTENT_ENCODING, [])?;
+        }
+        transaction.execute(ADD_LAST_MODIFIED, [])?;
+        if !initialize {
+            backfill_last_modified(&transaction, generations)?;
+        }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         storage_boundary!("catalog.before_upgrade_commit");
         transaction.commit()?;
     }
     Ok(catalog)
+}
+
+fn backfill_last_modified(catalog: &Connection, generations: &Path) -> Result<(), Error> {
+    // Seek by the unique generation index. Reset the read cursor before each
+    // update so it never scans a table that is being modified under it.
+    let mut next = catalog.prepare(
+        "SELECT generation FROM objects WHERE generation > ?1 ORDER BY generation LIMIT 1",
+    )?;
+    let mut update =
+        catalog.prepare("UPDATE objects SET last_modified = ?1 WHERE generation = ?2")?;
+    let mut after: &[u8] = &[];
+    let mut previous: GenerationId;
+    while let Some(id) = next
+        .query_row([after], |row| row.get::<_, GenerationId>(0))
+        .optional()?
+    {
+        let path = generations.join(generation_file_name(id));
+        let modified = maintenance::regular_file_metadata(&path)?.modified()?;
+        update.execute(params![unix_seconds(modified)?, id])?;
+        previous = id;
+        after = &previous;
+    }
+    Ok(())
 }
 
 fn require_bucket(catalog: &Connection, bucket: &[u8]) -> Result<(), Error> {

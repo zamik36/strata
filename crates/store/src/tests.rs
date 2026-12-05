@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use tempfile::tempdir;
 
+use crate::listing::{ListEntry, ListObjects};
+
 struct PausedInput {
     started: mpsc::Sender<()>,
     resume: mpsc::Receiver<()>,
@@ -29,6 +31,25 @@ fn body(mut reader: ObjectReader) -> Vec<u8> {
     let mut bytes = Vec::new();
     reader.copy_range(0..reader.meta.len, &mut bytes).unwrap();
     bytes
+}
+
+fn listed_object(store: &Store) -> listing::ListedObject {
+    let page = store
+        .list_objects(
+            "b",
+            ListObjects {
+                prefix: "",
+                group_by_slash: false,
+                start_after: None,
+                after: None,
+                limit: 1,
+            },
+        )
+        .unwrap();
+    let ListEntry::Object(object) = page.entries.into_iter().next().unwrap() else {
+        panic!("expected an object");
+    };
+    object
 }
 
 #[test]
@@ -72,6 +93,7 @@ fn empty_object_and_bucket_errors() {
     let store = Store::open(&root).unwrap();
     let mut reader = store.get("bucket", "key").unwrap();
     assert_eq!(reader.meta.etag, meta.etag);
+    assert_eq!(reader.meta.last_modified, meta.last_modified);
     assert!(matches!(
         reader.copy_range(0..1, io::sink()),
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
@@ -453,25 +475,18 @@ fn catalog_identifiers_and_schema_are_checked_before_use() {
     ));
 }
 
-#[test]
-fn legacy_catalog_and_snapshot_survive_upgrade_on_a_copy() {
-    let dir = tempdir().unwrap();
-    let source = dir.path().join("source");
-    let snapshot = dir.path().join("snapshot");
-    let restored = dir.path().join("restored");
+pub(super) const LEGACY_PAYLOAD: &[u8] = b"existing object";
+
+pub(super) fn write_legacy_store(source: &Path, version: i32) -> PathBuf {
     let generations = source.join(GENERATIONS_DIR);
     fs::create_dir_all(&generations).unwrap();
     File::create(source.join(LOCK_FILE)).unwrap();
 
-    let payload = b"existing v1 object";
     let mut encoded = Vec::new();
-    let (len, id) = write_sealed_generation(&payload[..], &mut encoded).unwrap();
-    fs::write(
-        generations.join(format!("{:032x}.gen", u128::from_be_bytes(id))),
-        encoded,
-    )
-    .unwrap();
-    let etag = md5::compute(payload);
+    let (len, id) = write_sealed_generation(LEGACY_PAYLOAD, &mut encoded).unwrap();
+    let generation = generations.join(generation_file_name(id));
+    fs::write(&generation, encoded).unwrap();
+    let etag = md5::compute(LEGACY_PAYLOAD);
     let catalog = Connection::open(source.join(CATALOG_FILE)).unwrap();
     let mode: String = catalog
         .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
@@ -482,7 +497,7 @@ fn legacy_catalog_and_snapshot_survive_upgrade_on_a_copy() {
         .pragma_update(None, "application_id", APPLICATION_ID)
         .unwrap();
     catalog
-        .pragma_update(None, "user_version", LEGACY_SCHEMA_VERSION)
+        .pragma_update(None, "user_version", version)
         .unwrap();
     catalog
         .execute("INSERT INTO buckets VALUES (?1)", [b"b"])
@@ -493,69 +508,176 @@ fn legacy_catalog_and_snapshot_survive_upgrade_on_a_copy() {
             params![b"b", b"k", id, len, etag.0, "text/plain"],
         )
         .unwrap();
-    drop(catalog);
+    if version == CONTENT_ENCODING_SCHEMA_VERSION {
+        catalog.execute(ADD_CONTENT_ENCODING, []).unwrap();
+        catalog
+            .execute("UPDATE objects SET content_encoding = 'identity'", [])
+            .unwrap();
+    }
+    generation
+}
 
-    maintenance::export(&source, &snapshot).unwrap();
-    let manifest = fs::read(snapshot.join("manifest")).unwrap();
-    assert!(manifest.starts_with(b"STS\x01"));
-    let snapshot_catalog = fs::read(snapshot.join(CATALOG_FILE)).unwrap();
-    maintenance::restore(&snapshot, &restored).unwrap();
-    #[cfg(unix)]
-    {
+#[test]
+fn legacy_catalog_upgrade_is_atomic_and_uses_original_mtime() {
+    for version in [LEGACY_SCHEMA_VERSION, CONTENT_ENCODING_SCHEMA_VERSION] {
+        let dir = tempdir().unwrap();
+        let generation = write_legacy_store(dir.path(), version);
+        let original = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+        OpenOptions::new()
+            .write(true)
+            .open(&generation)
+            .unwrap()
+            .set_modified(original + Duration::from_millis(750))
+            .unwrap();
+        #[cfg(unix)]
         for name in [GENERATIONS_DIR, CATALOG_FILE] {
-            let path = restored.join(name);
-            let saved = restored.join(format!("{name}.saved"));
+            let path = dir.path().join(name);
+            let saved = dir.path().join(format!("{name}.saved"));
             fs::rename(&path, &saved).unwrap();
             std::os::unix::fs::symlink(&saved, &path).unwrap();
-            assert!(Store::open(&restored).is_err());
+            assert!(Store::open(dir.path()).is_err());
             fs::remove_file(&path).unwrap();
             fs::rename(saved, path).unwrap();
         }
-    }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tests::writer_child", "--ignored"])
-        .env("STRATA_STORE_TEST_ROOT", &restored)
-        .env("STRATA_STORE_TEST_MODE", "upgrade")
-        .env("STRATA_STORE_TEST_POINT", "catalog.before_upgrade_commit")
-        .env("STRATA_STORE_TEST_ACTION", "exit")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(42), "{output:?}");
-
-    for path in [&source, &restored] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::writer_child", "--ignored"])
+            .env("STRATA_STORE_TEST_ROOT", dir.path())
+            .env("STRATA_STORE_TEST_MODE", "upgrade")
+            .env("STRATA_STORE_TEST_POINT", "catalog.before_upgrade_commit")
+            .env("STRATA_STORE_TEST_ACTION", "exit")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(42), "{output:?}");
         let catalog = Connection::open_with_flags(
-            path.join(CATALOG_FILE),
+            dir.path().join(CATALOG_FILE),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
-        let version: i32 = catalog
+        let still_legacy: i32 = catalog
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, LEGACY_SCHEMA_VERSION);
+        assert_eq!(still_legacy, version);
         assert!(
             catalog
-                .prepare("SELECT content_encoding FROM objects")
+                .prepare("SELECT last_modified FROM objects")
                 .is_err()
         );
+        assert_eq!(
+            catalog
+                .prepare("SELECT content_encoding FROM objects")
+                .is_ok(),
+            version == CONTENT_ENCODING_SCHEMA_VERSION
+        );
+        drop(catalog);
+
+        let store = Store::open(dir.path()).unwrap();
+        let reader = store.get("b", "k").unwrap();
+        assert_eq!(
+            reader.content_encoding(),
+            (version == CONTENT_ENCODING_SCHEMA_VERSION).then_some("identity")
+        );
+        assert_eq!(reader.meta.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(
+            reader.meta.etag,
+            format!("{:x}", md5::compute(LEGACY_PAYLOAD))
+        );
+        assert_eq!(reader.meta.last_modified, original);
+        assert_eq!(listed_object(&store).last_modified, original);
+        assert_eq!(body(reader), LEGACY_PAYLOAD);
+        let upgraded: i32 = store
+            .catalog()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(upgraded, SCHEMA_VERSION);
     }
-    let store = Store::open(&restored).unwrap();
-    let reader = store.get("b", "k").unwrap();
-    assert_eq!(reader.content_encoding(), None);
-    assert_eq!(reader.meta.content_type.as_deref(), Some("text/plain"));
-    assert_eq!(reader.meta.etag, format!("{etag:x}"));
-    assert_eq!(body(reader), payload);
-    let version: i32 = store
-        .catalog()
+}
+
+#[test]
+fn missing_legacy_generation_prevents_upgrade_and_export() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source");
+    write_legacy_store(&source, CONTENT_ENCODING_SCHEMA_VERSION);
+    let catalog_path = source.join(CATALOG_FILE);
+    // The missing generation sorts after the existing object in the backfill.
+    Connection::open(&catalog_path)
         .unwrap()
-        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .execute(
+            "INSERT INTO objects (bucket, key, generation, len, etag)
+             VALUES (?1, ?2, ?3, 0, zeroblob(16))",
+            params![b"b", b"missing", [u8::MAX; 16]],
+        )
         .unwrap();
-    assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(fs::read(snapshot.join("manifest")).unwrap(), manifest);
+    let original_catalog = fs::read(&catalog_path).unwrap();
+
+    let snapshot = dir.path().join("snapshot");
+    assert!(matches!(
+        Store::open(&source),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound
+    ));
+    assert!(matches!(
+        maintenance::export(&source, &snapshot),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound
+    ));
+    assert_eq!(fs::read(catalog_path).unwrap(), original_catalog);
+    assert!(!snapshot.exists());
+}
+
+#[test]
+fn conditional_replacement_publishes_last_modified_with_its_generation() {
+    let dir = tempdir().unwrap();
+    let original_file = write_legacy_store(dir.path(), LEGACY_SCHEMA_VERSION);
+    let original = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+    OpenOptions::new()
+        .write(true)
+        .open(&original_file)
+        .unwrap()
+        .set_modified(original)
+        .unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let reader = store.get("b", "k").unwrap();
+    let original_etag = &reader.meta.etag;
+    let replacement = b"replacement";
+    assert!(matches!(
+        store.put_conditional("b", "k", &replacement[..], None, PutCondition::IfAbsent),
+        Err(Error::PreconditionFailed)
+    ));
+    assert_eq!(store.get("b", "k").unwrap().meta.last_modified, original);
+    assert_eq!(listed_object(&store).last_modified, original);
+
+    let published = store
+        .put_conditional(
+            "b",
+            "k",
+            &replacement[..],
+            None,
+            PutCondition::IfMatch(original_etag),
+        )
+        .unwrap();
+    assert!(published.last_modified > original);
     assert_eq!(
-        fs::read(snapshot.join(CATALOG_FILE)).unwrap(),
-        snapshot_catalog
+        published
+            .last_modified
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos(),
+        0
     );
-    assert_eq!(fs::read_dir(snapshot).unwrap().count(), 3);
+    assert_eq!(published.etag, format!("{:x}", md5::compute(replacement)));
+    let listed = listed_object(&store);
+    assert_eq!(
+        (listed.etag, listed.last_modified),
+        (published.etag, published.last_modified)
+    );
+    assert_eq!(reader.meta.last_modified, original);
+    assert_eq!(body(reader), LEGACY_PAYLOAD);
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    let reader = store.get("b", "k").unwrap();
+    assert_eq!(reader.meta.last_modified, published.last_modified);
+    assert_eq!(listed_object(&store).last_modified, published.last_modified);
+    assert_eq!(body(reader), replacement);
 }
 
 #[cfg(target_os = "linux")]
