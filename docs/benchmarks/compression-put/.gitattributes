@@ -1,0 +1,2 @@
+*.sha256 text eol=lf
+measurements.jsonl -text
