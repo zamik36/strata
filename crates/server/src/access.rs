@@ -1,17 +1,22 @@
 //! A startup-only JSON array of exact bucket grants. Each object has an
 //! access_key_id, secret_env, bucket, and access ("read" or "read-write").
+//! Optional max_in_flight sets a per-key operation limit (1..=MAX_CONNECTIONS).
 //! The file is limited to 64 KiB and at most 128 grants.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use s3s::auth::SimpleAuth;
 use s3s::path::{S3Path, check_bucket_name};
 use s3s::{S3ErrorCode, S3Result};
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use tokio::sync::Semaphore;
+
+use crate::MAX_CONNECTIONS;
 
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_KEYS: usize = 128;
@@ -25,6 +30,7 @@ pub(super) struct BucketKeys {
 
 pub(super) struct BucketGrant {
     pub bucket: String,
+    pub slots: Option<Arc<Semaphore>>,
     access: Access,
 }
 
@@ -42,6 +48,14 @@ struct Entry {
     secret_env: String,
     bucket: String,
     access: Access,
+    #[serde(default, deserialize_with = "present_limit")]
+    max_in_flight: Option<Box<RawValue>>,
+}
+
+fn present_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<RawValue>>, D::Error> {
+    Box::<RawValue>::deserialize(deserializer).map(Some)
 }
 
 impl BucketKeys {
@@ -102,8 +116,24 @@ impl BucketKeys {
             if !raw.get().starts_with('{') {
                 return Err(error("expected a credential object"));
             }
-            let entry: Entry =
-                serde_json::from_str(raw.get()).map_err(|_| error("invalid credential object"))?;
+            let entry: Entry = serde_json::from_str(raw.get()).map_err(|_| {
+                error("invalid credential object (missing, invalid, unknown, or duplicate field)")
+            })?;
+            let slots = entry
+                .max_in_flight
+                .map(|raw| {
+                    serde_json::from_str::<usize>(raw.get())
+                        .ok()
+                        .filter(|limit| (1..=MAX_CONNECTIONS).contains(limit))
+                        .map(|limit| Arc::new(Semaphore::new(limit)))
+                        .ok_or_else(|| {
+                            format!(
+                                "--bucket-keys entry {}: max_in_flight must be an integer in 1..={MAX_CONNECTIONS}",
+                                index + 1
+                            )
+                        })
+                })
+                .transpose()?;
             if !valid_identifier(&entry.access_key_id, b"_-") {
                 return Err(error("invalid access_key_id"));
             }
@@ -134,6 +164,7 @@ impl BucketKeys {
                 entry.access_key_id,
                 BucketGrant {
                     bucket: entry.bucket,
+                    slots,
                     access: entry.access,
                 },
             );

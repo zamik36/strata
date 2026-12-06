@@ -72,16 +72,19 @@ pub(crate) fn service(store: Store, auth: SimpleAuth, keys: BucketKeys) -> S3Ser
 
 struct LocalProfile(Arc<BucketKeys>);
 
+#[derive(Clone)]
+struct OperationSlot {
+    _connection: ConnectionSlot,
+    _key: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
 #[async_trait]
 impl S3Access for LocalProfile {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
         let credentials = cx.credentials().ok_or(S3ErrorCode::AccessDenied)?;
         let operation = cx.s3_op().name();
-        if self
-            .0
-            .grant(&credentials.access_key)?
-            .is_some_and(|grant| !grant.permits(operation, cx.s3_path()))
-        {
+        let grant = self.0.grant(&credentials.access_key)?;
+        if grant.is_some_and(|grant| !grant.permits(operation, cx.s3_path())) {
             return Err(S3ErrorCode::AccessDenied.into());
         }
         let operation_headers: &[&str] = match operation {
@@ -209,6 +212,24 @@ impl S3Access for LocalProfile {
                 ));
             }
         }
+        let extensions = cx.extensions_mut();
+        let connection = extensions
+            .get::<ConnectionSlot>()
+            .ok_or(S3ErrorCode::InternalError)?
+            .clone();
+        let key = grant
+            .and_then(|grant| grant.slots.as_ref())
+            .map(|slots| {
+                Arc::clone(slots)
+                    .try_acquire_owned()
+                    .map(Arc::new)
+                    .map_err(|_| S3ErrorCode::SlowDown)
+            })
+            .transpose()?;
+        extensions.insert(OperationSlot {
+            _connection: connection,
+            _key: key,
+        });
         Ok(())
     }
 }
@@ -873,21 +894,21 @@ fn decode_list_token(token: &str, scope: &blake3::Hasher, max_name_bytes: usize)
 }
 
 impl Gateway {
-    fn storage<T>(&self, request: &S3Request<T>) -> S3Result<(Arc<Store>, ConnectionSlot)> {
+    fn storage<T>(&self, request: &S3Request<T>) -> S3Result<(Arc<Store>, OperationSlot)> {
         let slot = request
             .extensions
-            .get::<ConnectionSlot>()
+            .get::<OperationSlot>()
             .ok_or(S3ErrorCode::InternalError)?;
         Ok((Arc::clone(&self.store), slot.clone()))
     }
 }
 
 async fn blocking<T: Send + 'static>(
-    slot: ConnectionSlot,
+    slot: OperationSlot,
     job: impl FnOnce() -> S3Result<T> + Send + 'static,
 ) -> S3Result<T> {
     tokio::task::spawn_blocking(move || {
-        let _permit = slot.0;
+        let _slot = slot;
         job()
     })
     .await
@@ -1000,7 +1021,7 @@ fn resolve_range(range: Option<&Range>, len: u64) -> S3Result<ByteRange<u64>> {
     Err(error)
 }
 
-fn download(reader: ObjectReader, range: ByteRange<u64>, slot: ConnectionSlot) -> StreamingBlob {
+fn download(reader: ObjectReader, range: ByteRange<u64>, slot: OperationSlot) -> StreamingBlob {
     if range.is_empty() {
         return StreamingBlob::from_bytes(Bytes::new());
     }
@@ -1023,4 +1044,61 @@ fn download(reader: ObjectReader, range: ByteRange<u64>, slot: ConnectionSlot) -
             Ok::<_, S3Error>(Some((bytes, (reader, range, slot))))
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+    use tokio::sync::{Semaphore, oneshot};
+    use tokio::time::{Instant, timeout, timeout_at};
+
+    #[tokio::test]
+    async fn expired_put_keeps_its_permits_while_storage_is_running() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(directory.path()).unwrap());
+        store.create_bucket("bucket").unwrap();
+        let writer = store.clone();
+        let global = Arc::new(Semaphore::new(1));
+        let key = Arc::new(Semaphore::new(1));
+        let slot = OperationSlot {
+            _connection: ConnectionSlot {
+                _permit: Arc::new(global.clone().try_acquire_owned().unwrap()),
+            },
+            _key: Some(Arc::new(key.clone().try_acquire_owned().unwrap())),
+        };
+        let (started, ready) = oneshot::channel();
+        let (resume, paused) = mpsc::channel();
+        let mut job = Box::pin(blocking(slot, move || {
+            started.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            writer
+                .put("bucket", "object", &b"body"[..], None)
+                .map_err(store_error)
+        }));
+        tokio::select! {
+            _ = &mut job => panic!("write finished before being resumed"),
+            result = ready => result.unwrap(),
+        }
+        assert!(timeout_at(Instant::now(), job).await.is_err());
+        assert_eq!(global.available_permits(), 0);
+        assert_eq!(key.available_permits(), 0);
+        assert!(matches!(
+            store.get("bucket", "object"),
+            Err(StoreError::NoSuchKey)
+        ));
+        resume.send(()).unwrap();
+        let _key = timeout(Duration::from_secs(10), key.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        let _global = timeout(Duration::from_secs(10), global.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut reader = store.get("bucket", "object").unwrap();
+        let mut body = Vec::new();
+        reader.copy_range(0..reader.meta.len, &mut body).unwrap();
+        assert_eq!(body, b"body");
+    }
 }

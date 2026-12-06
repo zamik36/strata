@@ -37,7 +37,9 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Shared with the storage job, so a disconnect cannot free its slot early.
 #[derive(Clone)]
-struct ConnectionSlot(Arc<OwnedSemaphorePermit>);
+struct ConnectionSlot {
+    _permit: Arc<OwnedSemaphorePermit>,
+}
 
 struct Args {
     data_dir: PathBuf,
@@ -206,7 +208,9 @@ async fn serve(
             .acquire_owned()
             .await
             .map_err(io::Error::other)?;
-        let slot = ConnectionSlot(Arc::new(permit));
+        let slot = ConnectionSlot {
+            _permit: Arc::new(permit),
+        };
         let (socket, _) = listener.accept().await?;
         let deadline = Instant::now() + CONNECTION_TIMEOUT;
         let service = service.clone();

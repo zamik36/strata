@@ -54,12 +54,15 @@ aws --endpoint-url https://localhost:3900 s3api list-buckets
     "access_key_id": "telemetry-reader",
     "secret_env": "STRATA_TELEMETRY_READER_SECRET",
     "bucket": "telemetry",
-    "access": "read"
+    "access": "read",
+    "max_in_flight": 4
   }
 ]
 ```
 
 Задайте секрет в переменной `STRATA_TELEMETRY_READER_SECRET` процесса сервера. Приложение использует `telemetry-reader` как AWS access key ID и тот же секрет как AWS secret access key. Режим `read-write` дополнительно разрешает запись и удаление объектов. Управление бакетами доступно администратору. Изменения прав и секретов вступают в силу после перезапуска.
+
+В примере `max_in_flight` разрешает приложению до четырёх одновременных операций. Пятое чтение при занятых местах получит `503 SlowDown`. Допустимы целые числа от 1 до 16. Если поле пропущено, действует общий предел узла в 16 соединений. Два ключа одного бакета могут иметь разные лимиты.
 
 ### Метрики узла
 

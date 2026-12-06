@@ -11,11 +11,19 @@ import secrets
 import socket
 import subprocess
 import tempfile
+import time
+from contextlib import contextmanager
+from http.client import HTTPConnection, parse_headers
 from pathlib import Path
+from xml.etree import ElementTree
 
 import boto3
 import botocore
 from botocore.config import Config
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
+from botocore.exceptions import ClientError
 
 from s3_smoke import expect_error, read, running_server
 
@@ -74,7 +82,13 @@ def check_invalid_startup(binary, directory, port, env, grants):
         "admin key ID": (config, json.dumps([dict(reader, access_key_id=ADMIN_ID)])),
         "duplicate scoped secret": (config, json.dumps([reader, dict(grants[1], secret_env=READER_ENV)])),
         "admin secret": (config, json.dumps([dict(reader, secret_env="AWS_SECRET_ACCESS_KEY")])),
+        "duplicate limit": (config, "[" + json.dumps(reader)[:-1]
+                            + ', "max_in_flight": 1, "max_in_flight": 2}]'),
     }
+    for limit in (None, True, 0, -1, 17, 1.0, inline_secret):
+        invalid[f"invalid limit {type(limit).__name__} {len(invalid)}"] = (
+            config, json.dumps([dict(reader, max_in_flight=limit)]),
+        )
     forbidden = [inline_secret, env["AWS_SECRET_ACCESS_KEY"]]
     forbidden.extend(env[entry["secret_env"]] for entry in grants)
     for label, (path, contents) in invalid.items():
@@ -90,6 +104,134 @@ def check_invalid_startup(binary, directory, port, env, grants):
         assert b"--bucket-keys" in output, f"{label}: missing bucket-key diagnostic"
         assert not root.exists(), f"{label}: opened the store before rejecting the config"
         print(f"Invalid startup rejected ({label})")
+
+
+@contextmanager
+def signed_connection(port, key_id, secret, method, obj, body=None):
+    host = f"127.0.0.1:{port}"
+    path = f"/{obj['Bucket']}/{obj['Key']}"
+    headers = {"Host": host}
+    if body is not None:
+        headers.update({"Content-Length": str(len(body)), "Expect": "100-continue"})
+    request = AWSRequest(method=method, url=f"http://{host}{path}", data=body, headers=headers)
+    S3SigV4Auth(Credentials(key_id, secret), "s3", "us-east-1").add_auth(request)
+    connection = HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        # Advertise a small receive window during the handshake. The slow GET
+        # should still be streaming when we check the writer's other request.
+        connection.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        connection.sock.settimeout(connection.timeout)
+        connection.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+        connection.sock.connect(("127.0.0.1", port))
+        connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        for name, value in request.headers.items():
+            connection.putheader(name, value)
+        connection.endheaders()
+        yield connection
+    finally:
+        connection.close()
+
+
+def expect_continue(connection):
+    with connection.sock.makefile("rb", buffering=0) as interim:
+        assert interim.readline(1024).split(maxsplit=2)[:2] == [b"HTTP/1.1", b"100"]
+        parse_headers(interim)
+
+
+def check_concurrency(port, env, admin, reader, writer):
+    upload = {**OWN, "Key": "slow-upload"}
+    cancelled = {**OWN, "Key": "cancelled-upload"}
+    protected = {**OWN, "Key": "throttled-overwrite"}
+    large = {**OWN, "Key": "slow-download"}
+    body = b"first half\nsecond half\n"
+    payload = secrets.token_bytes(8 * 1024 * 1024)
+    writer_signer = (port, WRITER_ID, env[WRITER_ENV])
+    reader_signer = (port, READER_ID, env[READER_ENV])
+    admin.put_object(**protected, Body=b"original")
+    admin.put_object(**large, Body=payload)
+
+    def wait_for_release():
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                writer.put_object(**protected, Body=b"retry")
+                return
+            except ClientError as error:
+                if error.response["Error"]["Code"] != "SlowDown" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+
+    with signed_connection(*writer_signer, "PUT", upload, body) as slow:
+        expect_continue(slow)
+        slow.send(body[:5])
+        # getresponse() skips interim 100 responses. Check the first status
+        # directly so a client waiting for Continue can keep its body unsent.
+        with signed_connection(*writer_signer, "PUT", protected, b"overwrite") as rejected:
+            with rejected.sock.makefile("rb") as response:
+                status = response.readline(1024)
+                assert status.split(maxsplit=2)[:2] == [b"HTTP/1.1", b"503"], status
+                headers = parse_headers(response)
+                error = ElementTree.fromstring(response.read(int(headers["Content-Length"])))
+                assert error.findtext("Code") == "SlowDown"
+                assert headers["x-amz-request-id"] == error.findtext("RequestId")
+                assert error.findtext("RequestId")
+        assert read(reader, protected)[1] == b"original"
+        expect_error(lambda: writer.put_object(**OTHER, Key="forbidden", Body=b"x"),
+                     {403}, "AccessDenied")
+        slow.send(body[5:])
+        with slow.getresponse() as response:
+            assert response.status == 200
+    wait_for_release()
+    assert read(writer, upload)[1] == body
+
+    with signed_connection(*writer_signer, "PUT", cancelled, body) as slow:
+        expect_continue(slow)
+        slow.send(body[:5])
+        expect_error(writer.list_buckets, {503}, "SlowDown")
+    wait_for_release()
+    expect_error(lambda: writer.get_object(**cancelled), {404}, "NoSuchKey")
+
+    # Keep the client connected so only the server's 60 s connection deadline
+    # cancels this incomplete upload. Other operations should reclaim the slot.
+    started = time.monotonic()
+    with signed_connection(*writer_signer, "PUT", cancelled, body) as expired:
+        expect_continue(expired)
+        expired.send(body[:5])
+        expect_error(writer.list_buckets, {503}, "SlowDown")
+        expired.sock.settimeout(75)
+        try:
+            assert expired.sock.recv(1) == b""
+        except ConnectionResetError:
+            pass
+        assert time.monotonic() - started >= 55, "connection closed before its deadline"
+        wait_for_release()
+        expect_error(lambda: writer.get_object(**cancelled), {404}, "NoSuchKey")
+
+    with signed_connection(*writer_signer, "GET", large) as slow:
+        with slow.getresponse() as response:
+            assert response.status == 200
+            first = response.read(1)
+            expect_error(writer.list_buckets, {503}, "SlowDown")
+            assert read(reader, protected)[1] == b"retry"
+            assert first + response.read() == payload
+    wait_for_release()
+
+    with signed_connection(*writer_signer, "GET", large) as slow:
+        with slow.getresponse() as response:
+            assert response.status == 200 and response.read(1) == payload[:1]
+            expect_error(writer.list_buckets, {503}, "SlowDown")
+    wait_for_release()
+
+    with signed_connection(*reader_signer, "GET", large) as slow:
+        with slow.getresponse() as response:
+            assert response.status == 200
+            first = response.read(1)
+            assert read(reader, protected)[1] == b"retry"
+            assert first + response.read() == payload
+    for obj in (upload, protected, large):
+        admin.delete_object(**obj)
+    print("Per-key admission, early SlowDown, PUT completion/cancel/deadline, GET EOF/cancel, "
+          "and absent-limit concurrency passed")
 
 
 def check_cli(aws, endpoint, directory, env):
@@ -145,9 +287,10 @@ def exercise(binary, aws, directory):
         env[key] = secrets.token_urlsafe(32)
     grants = [
         dict(access_key_id=READER_ID, secret_env=READER_ENV, bucket=OWN["Bucket"], access="read"),
-        dict(access_key_id=WRITER_ID, secret_env=WRITER_ENV, bucket=OWN["Bucket"], access="read-write"),
+        dict(access_key_id=WRITER_ID, secret_env=WRITER_ENV, bucket=OWN["Bucket"],
+             access="read-write", max_in_flight=1),
         dict(access_key_id=OTHER_READER_ID, secret_env=OTHER_READER_ENV,
-             bucket=OTHER["Bucket"], access="read"),
+             bucket=OTHER["Bucket"], access="read", max_in_flight=16),
     ]
     check_invalid_startup(binary, directory, port, env, grants)
     config = Config(
@@ -188,6 +331,7 @@ def exercise(binary, aws, directory):
             expect_error(lambda: scoped.list_objects_v2(**OWN), {404}, "NoSuchBucket")
             expect_error(lambda: scoped.create_bucket(**OWN), {403}, "AccessDenied")
         admin.create_bucket(**OWN)
+        check_concurrency(port, env, admin, reader, writer)
         for scoped in (reader, writer):
             # An empty bucket would allow deletion if the permission check were absent.
             expect_error(lambda: scoped.delete_bucket(**OWN), {403}, "AccessDenied")
