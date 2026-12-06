@@ -55,6 +55,17 @@ impl SpaceBudget {
         )
     }
 
+    /// Bounds growth of the only writer on a private staging budget.
+    pub(crate) fn file_growth_limit(&self, dir: &Path) -> io::Result<u64> {
+        self.with_space(
+            || volume(dir),
+            |space| {
+                space.admit(0)?;
+                Ok((space.available - space.required(0)) / space.block * space.block)
+            },
+        )
+    }
+
     fn with_space<T>(
         &self,
         stats: impl FnOnce() -> io::Result<Volume>,
@@ -131,16 +142,18 @@ impl Volume {
     }
 
     fn admit(self, growth: u64) -> io::Result<()> {
-        // Extent metadata and directory updates can allocate additional blocks.
-        let metadata = METADATA_ALLOWANCE.max(self.block.saturating_mul(4));
-        let required = self
-            .reserve()
-            .saturating_add(metadata)
-            .saturating_add(growth);
-        if self.available < required {
+        if self.available < self.required(growth) {
             return Err(storage_full());
         }
         Ok(())
+    }
+
+    fn required(self, growth: u64) -> u64 {
+        // Extent metadata and directory updates can allocate additional blocks.
+        let metadata = METADATA_ALLOWANCE.max(self.block.saturating_mul(4));
+        self.reserve()
+            .saturating_add(metadata)
+            .saturating_add(growth)
     }
 }
 

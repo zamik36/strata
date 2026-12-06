@@ -247,9 +247,12 @@ def exercise(binary, aws, admin, directory, profile):
         sdk.create_bucket(Bucket=obj["Bucket"])
         sdk.head_bucket(Bucket=obj["Bucket"])
         expect_error(lambda: bad_sdk.head_bucket(**bucket), {403})
+        before_put = int(time.time())
         result = sdk.put_object(**obj, Body=payload, ContentType="application/x-strata-demo")
+        after_put = int(time.time())
         assert result["ETag"] == etag
         metadata = sdk.head_object(**obj)
+        assert before_put <= int(metadata["LastModified"].timestamp()) <= after_put
         assert (metadata["ContentLength"], metadata["ETag"]) == (len(payload), etag)
         assert metadata["ContentType"] == "application/x-strata-demo"
         expect_error(lambda: sdk.delete_bucket(**bucket), {409}, "BucketNotEmpty")

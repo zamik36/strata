@@ -88,9 +88,10 @@ fn export_of_closed_legacy_store_records_source_mtime() {
 
         let restored = dir.path().join("restored");
         restore(&snapshot, &restored).unwrap();
+        export(&restored, &dir.path().join("second-snapshot")).unwrap();
         change_generation_mtime(&generation(&restored), newer);
         let reader = Store::open(&restored).unwrap().get("b", "k").unwrap();
-        assert_eq!(reader.meta.last_modified, original);
+        assert_eq!(reader.last_modified(), original);
         assert_eq!(
             reader.content_encoding(),
             (version == CONTENT_ENCODING_SCHEMA_VERSION).then_some("identity")
@@ -142,7 +143,7 @@ fn historical_snapshots_keep_the_time_visible_in_the_snapshot() {
         change_generation_mtime(&generation(&restored), observed + Duration::from_secs(100));
         let store = Store::open(&restored).unwrap();
         let mut reader = store.get("b", "k").unwrap();
-        assert_eq!(reader.meta.last_modified, observed);
+        assert_eq!(reader.last_modified(), observed);
         assert_eq!(
             reader.content_encoding(),
             (version == CONTENT_ENCODING_SCHEMA_VERSION).then_some("identity")
@@ -161,6 +162,26 @@ fn historical_snapshots_keep_the_time_visible_in_the_snapshot() {
         );
         assert_eq!(fs::read_dir(snapshot).unwrap().count(), 3);
     }
+}
+
+#[test]
+fn restored_rollback_mode_snapshot_supports_immediate_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = snapshot_with_object(dir.path());
+    let path = snapshot.join(CATALOG_FILE);
+    let catalog = Connection::open(&path).unwrap();
+    let mode: String = catalog
+        .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    catalog.close().unwrap();
+    update_manifest_digest(&snapshot, &path, CATALOG_DIGEST_OFFSET);
+    let original = fs::read(&path).unwrap();
+
+    let restored = dir.path().join("restored");
+    restore(&snapshot, &restored).unwrap();
+    export(&restored, &dir.path().join("next-snapshot")).unwrap();
+    assert_eq!(fs::read(path).unwrap(), original);
 }
 
 #[test]
@@ -237,6 +258,82 @@ fn export_requires_completed_wal_checkpoint() {
         matches!(export(&source, &skipped), Err(Error::Io(error)) if error.to_string().contains("checkpoint did not complete"))
     );
     assert!(!skipped.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires STRATA_TEST_TMPFS pointing to a dedicated 8 MiB Linux tmpfs"]
+fn legacy_export_limits_catalog_growth_on_tmpfs() {
+    const MIB: u64 = 1024 * 1024;
+    let mount = std::env::var_os("STRATA_TEST_TMPFS").expect("set STRATA_TEST_TMPFS");
+    let mount = Path::new(&mount);
+    let stats = rustix::fs::statvfs(mount).unwrap();
+    assert_eq!(rustix::fs::statfs(mount).unwrap().f_type, 0x0102_1994);
+    assert_eq!(stats.f_blocks * stats.f_frsize, 8 * MIB);
+    let available = || {
+        let stats = rustix::fs::statvfs(mount).unwrap();
+        stats.f_bavail * stats.f_frsize
+    };
+
+    for version in [LEGACY_SCHEMA_VERSION, CONTENT_ENCODING_SCHEMA_VERSION] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        write_legacy_store(&source, version);
+        let source_catalog = source.join(CATALOG_FILE);
+        let mut catalog = Connection::open(&source_catalog).unwrap();
+        let transaction = catalog.transaction().unwrap();
+        let empty_etag = md5::compute([]).0;
+        for index in 0..512 {
+            // Straddle SQLite's inline payload limit on a 4 KiB index page:
+            // adding the timestamp moves some rows onto new overflow pages.
+            let width = 930 + index % 64;
+            let key = format!("{index:0width$}");
+            let mut encoded = Vec::new();
+            let (_, id) =
+                strata_generation::write_sealed_generation(io::empty(), &mut encoded).unwrap();
+            transaction
+                .execute(
+                    "INSERT INTO objects (bucket, key, generation, len, etag, content_type)
+                     VALUES (x'62', ?1, ?2, 0, ?3, NULL)",
+                    rusqlite::params![key.as_bytes(), id, empty_etag],
+                )
+                .unwrap();
+            let mut file =
+                File::create(source.join(GENERATIONS_DIR).join(generation_file_name(id))).unwrap();
+            file.write_all(&encoded).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(1_234_567_890))
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        catalog.execute_batch("VACUUM").unwrap();
+        drop(catalog);
+
+        let len = fs::metadata(&source_catalog).unwrap().len();
+        let destination = tempfile::tempdir_in(mount).unwrap();
+        let filler = tempfile::tempfile_in(mount).unwrap();
+        // Admit the checkpointed copy and metadata allowance, with zero pages
+        // left for migration. The fixture forces a split during the backfill.
+        rustix::fs::fallocate(
+            &filler,
+            rustix::fs::FallocateFlags::KEEP_SIZE,
+            0,
+            available() - (MIB + 64 * 1024 + len),
+        )
+        .unwrap();
+        let error = export(&source, &destination.path().join("snapshot")).unwrap_err();
+        assert!(
+            matches!(&error, Error::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == rusqlite::ErrorCode::DiskFull),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+        assert!(available() >= MIB);
+        let catalog = Connection::open(&source_catalog).unwrap();
+        assert_eq!(check_catalog_version(&catalog).unwrap(), version);
+        drop(catalog);
+        drop(filler);
+        export(&source, &destination.path().join("snapshot")).unwrap();
+    }
 }
 
 #[cfg(target_os = "linux")]

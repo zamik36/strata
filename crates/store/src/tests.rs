@@ -93,7 +93,6 @@ fn empty_object_and_bucket_errors() {
     let store = Store::open(&root).unwrap();
     let mut reader = store.get("bucket", "key").unwrap();
     assert_eq!(reader.meta.etag, meta.etag);
-    assert_eq!(reader.meta.last_modified, meta.last_modified);
     assert!(matches!(
         reader.copy_range(0..1, io::sink()),
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
@@ -518,6 +517,42 @@ pub(super) fn write_legacy_store(source: &Path, version: i32) -> PathBuf {
 }
 
 #[test]
+fn failed_stale_upload_cleanup_rolls_back_legacy_upgrade() {
+    for version in [LEGACY_SCHEMA_VERSION, CONTENT_ENCODING_SCHEMA_VERSION] {
+        let dir = tempfile::tempdir().unwrap();
+        write_legacy_store(dir.path(), version);
+        let stale = dir.path().join(GENERATIONS_DIR).join(".put-123abc");
+        fs::write(&stale, b"partial upload").unwrap();
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "tests::writer_child"])
+                .env("STRATA_STORE_TEST_ROOT", dir.path())
+                .env("STRATA_STORE_TEST_MODE", "cleanup_failure")
+                .env(
+                    "STRATA_STORE_TEST_POINT",
+                    "catalog.before_stale_upload_remove"
+                )
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(stale.is_file());
+        let catalog = Connection::open(dir.path().join(CATALOG_FILE)).unwrap();
+        let actual: i32 = catalog
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(actual, version);
+        maintenance::check_catalog_schema(&catalog, version).unwrap();
+        drop(catalog);
+        assert_eq!(
+            body(Store::open(dir.path()).unwrap().get("b", "k").unwrap()),
+            LEGACY_PAYLOAD
+        );
+        assert!(!stale.exists());
+    }
+}
+
+#[test]
 fn legacy_catalog_upgrade_is_atomic_and_uses_original_mtime() {
     for version in [LEGACY_SCHEMA_VERSION, CONTENT_ENCODING_SCHEMA_VERSION] {
         let dir = tempdir().unwrap();
@@ -581,7 +616,7 @@ fn legacy_catalog_upgrade_is_atomic_and_uses_original_mtime() {
             reader.meta.etag,
             format!("{:x}", md5::compute(LEGACY_PAYLOAD))
         );
-        assert_eq!(reader.meta.last_modified, original);
+        assert_eq!(reader.last_modified(), original);
         assert_eq!(listed_object(&store).last_modified, original);
         assert_eq!(body(reader), LEGACY_PAYLOAD);
         let upgraded: i32 = store
@@ -624,6 +659,22 @@ fn missing_legacy_generation_prevents_upgrade_and_export() {
 }
 
 #[test]
+fn last_modified_round_trips_at_portable_calendar_limits() {
+    for seconds in [-11_644_473_600, -1, 0, 253_402_300_799] {
+        assert_eq!(
+            unix_seconds(last_modified_time(seconds).unwrap()).unwrap(),
+            seconds
+        );
+    }
+    for seconds in [-11_644_473_601, 253_402_300_800] {
+        assert_eq!(
+            last_modified_time(seconds).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
 fn conditional_replacement_publishes_last_modified_with_its_generation() {
     let dir = tempdir().unwrap();
     let original_file = write_legacy_store(dir.path(), LEGACY_SCHEMA_VERSION);
@@ -642,7 +693,7 @@ fn conditional_replacement_publishes_last_modified_with_its_generation() {
         store.put_conditional("b", "k", &replacement[..], None, PutCondition::IfAbsent),
         Err(Error::PreconditionFailed)
     ));
-    assert_eq!(store.get("b", "k").unwrap().meta.last_modified, original);
+    assert_eq!(store.get("b", "k").unwrap().last_modified(), original);
     assert_eq!(listed_object(&store).last_modified, original);
 
     let published = store
@@ -654,10 +705,10 @@ fn conditional_replacement_publishes_last_modified_with_its_generation() {
             PutCondition::IfMatch(original_etag),
         )
         .unwrap();
-    assert!(published.last_modified > original);
+    let published_date = store.get("b", "k").unwrap().last_modified();
+    assert!(published_date > original);
     assert_eq!(
-        published
-            .last_modified
+        published_date
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .subsec_nanos(),
@@ -667,16 +718,16 @@ fn conditional_replacement_publishes_last_modified_with_its_generation() {
     let listed = listed_object(&store);
     assert_eq!(
         (listed.etag, listed.last_modified),
-        (published.etag, published.last_modified)
+        (published.etag, published_date)
     );
-    assert_eq!(reader.meta.last_modified, original);
+    assert_eq!(reader.last_modified(), original);
     assert_eq!(body(reader), LEGACY_PAYLOAD);
     drop(store);
 
     let store = Store::open(dir.path()).unwrap();
     let reader = store.get("b", "k").unwrap();
-    assert_eq!(reader.meta.last_modified, published.last_modified);
-    assert_eq!(listed_object(&store).last_modified, published.last_modified);
+    assert_eq!(reader.last_modified(), published_date);
+    assert_eq!(listed_object(&store).last_modified, published_date);
     assert_eq!(body(reader), replacement);
 }
 
@@ -790,6 +841,7 @@ fn writer_child() {
         "upgrade" => {
             Store::open(root).unwrap();
         }
+        "cleanup_failure" => assert!(matches!(Store::open(root), Err(Error::Io(_)))),
         "partial" => {
             struct ExitOnRead;
 

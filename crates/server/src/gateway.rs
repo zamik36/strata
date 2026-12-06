@@ -31,8 +31,8 @@ use s3s::path::check_bucket_name;
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::stream::upload_stream::UploadStreamError;
 use s3s::{
-    BodySizeLimitExceeded, S3, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, StdError,
-    s3_error,
+    Body, BodySizeLimitExceeded, HttpResponse, S3, S3Error, S3ErrorCode, S3Request, S3Response,
+    S3Result, StdError, s3_error,
 };
 use strata_store::listing::{
     BucketPage, ListEntry, ListObjects, MAX_BUCKET_BYTES, MAX_BUCKETS_PER_LIST,
@@ -355,7 +355,7 @@ impl S3 for Gateway {
         let (store, slot) = self.storage(&request)?;
         let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
         blocking(slot, move || {
-            list_objects_output(&store, request.input, &credentials).map(S3Response::new)
+            list_objects_output(&store, request.input, &credentials)
         })
         .await
     }
@@ -440,7 +440,7 @@ impl S3 for Gateway {
         let e_tag = Some(ETag::Strong(reader.meta.etag.clone()));
         let content_type = reader.meta.content_type.clone();
         let content_encoding = reader.content_encoding().map(str::to_owned);
-        let last_modified = Some(reader.meta.last_modified.into());
+        let last_modified = Some(reader.last_modified().into());
         Ok(S3Response::new(GetObjectOutput {
             body: Some(download(reader, range, slot)),
             accept_ranges: Some("bytes".to_owned()),
@@ -460,10 +460,11 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         let (store, slot) = self.storage(&request)?;
         let input = request.input;
-        let (meta, content_encoding) = blocking(slot, move || {
+        let (meta, content_encoding, last_modified) = blocking(slot, move || {
             let reader = store.get(&input.bucket, &input.key).map_err(store_error)?;
             let content_encoding = reader.content_encoding().map(str::to_owned);
-            Ok((reader.meta, content_encoding))
+            let last_modified = reader.last_modified();
+            Ok((reader.meta, content_encoding, last_modified))
         })
         .await?;
         check_read_conditions(
@@ -478,7 +479,7 @@ impl S3 for Gateway {
             content_type: meta.content_type,
             content_encoding,
             e_tag: Some(ETag::Strong(meta.etag)),
-            last_modified: Some(meta.last_modified.into()),
+            last_modified: Some(last_modified.into()),
             ..Default::default()
         }))
     }
@@ -525,12 +526,13 @@ fn list_buckets_output(
         .prefix
         .as_deref()
         .map(|prefix| {
-            list_text(prefix, false).map_err(|_| {
-                s3_error!(
+            if prefix.contains('\r') || !is_xml_text(prefix) {
+                return Err(s3_error!(
                     InvalidArgument,
                     "Bucket prefix must be representable in XML"
-                )
-            })
+                ));
+            }
+            Ok(prefix.to_owned())
         })
         .transpose()?;
     let scope = list_buckets_token_scope(credentials, prefix, input.bucket_region.as_deref());
@@ -607,7 +609,7 @@ fn list_objects_output(
     store: &Store,
     input: ListObjectsV2Input,
     credentials: &Credentials,
-) -> S3Result<ListObjectsV2Output> {
+) -> S3Result<S3Response<ListObjectsV2Output>> {
     let prefix = input.prefix.as_deref().unwrap_or_default();
     let start_after = input.start_after.as_deref();
     if prefix.len() > MAX_KEY_BYTES || start_after.is_some_and(|key| key.len() > MAX_KEY_BYTES) {
@@ -660,10 +662,14 @@ fn list_objects_output(
             })
         })
         .transpose()?;
-    let encoded_prefix = list_text(prefix, url_encoded)?;
-    let encoded_start_after = start_after
-        .map(|key| list_text(key, url_encoded))
-        .transpose()?;
+    let mut escape_cr = false;
+    let mut encode = |value: &str| {
+        let text = list_text(value, url_encoded)?;
+        escape_cr |= !url_encoded && value.contains('\r');
+        Ok::<_, S3Error>(text)
+    };
+    let encoded_prefix = encode(prefix)?;
+    let encoded_start_after = start_after.map(&mut encode).transpose()?;
     let page = store
         .list_objects(
             &input.bucket,
@@ -682,7 +688,7 @@ fn list_objects_output(
     for entry in page.entries {
         match entry {
             ListEntry::Object(object) => contents.push(Object {
-                key: Some(list_text(&object.key, url_encoded)?),
+                key: Some(encode(&object.key)?),
                 size: Some(object.len as i64),
                 e_tag: Some(ETag::Strong(object.etag)),
                 last_modified: Some(object.last_modified.into()),
@@ -692,19 +698,15 @@ fn list_objects_output(
                 ..Default::default()
             }),
             ListEntry::CommonPrefix(prefix) => common_prefixes.push(CommonPrefix {
-                prefix: Some(list_text(&prefix, url_encoded)?),
+                prefix: Some(encode(&prefix)?),
             }),
         }
     }
-    Ok(ListObjectsV2Output {
+    let mut response = S3Response::new(ListObjectsV2Output {
         name: Some(input.bucket),
         prefix: Some(encoded_prefix),
         start_after: encoded_start_after,
-        delimiter: input
-            .delimiter
-            .as_deref()
-            .map(|value| list_text(value, url_encoded))
-            .transpose()?,
+        delimiter: input.delimiter.as_deref().map(encode).transpose()?,
         encoding_type: input.encoding_type,
         max_keys: Some(max_keys),
         key_count: Some(key_count),
@@ -716,7 +718,50 @@ fn list_objects_output(
         contents: Some(contents),
         common_prefixes: Some(common_prefixes),
         ..Default::default()
-    })
+    });
+    if escape_cr {
+        response.extensions.insert(EscapeListingCarriageReturns);
+    }
+    Ok(response)
+}
+
+#[derive(Clone)]
+struct EscapeListingCarriageReturns;
+
+pub(crate) fn escape_listing_carriage_returns(
+    mut response: HttpResponse,
+) -> S3Result<HttpResponse> {
+    if response
+        .extensions_mut()
+        .remove::<EscapeListingCarriageReturns>()
+        .is_none()
+    {
+        return Ok(response);
+    }
+
+    // s3s buffers ListObjectsV2 XML and escapes markup, but emits CR verbatim.
+    // XML parsers normalize literal CR and CRLF, so escape CR after serialization.
+    let body = response
+        .body_mut()
+        .take_bytes()
+        .ok_or(S3ErrorCode::InternalError)?;
+    let count = body.iter().filter(|&&byte| byte == b'\r').count();
+    const REFERENCE: &[u8] = b"&#13;";
+    // At most one key per entry plus the prefix and start-after echoes can
+    // contain CR, bounded by (MAX_OBJECTS_PER_PAGE + 2) * MAX_KEY_BYTES.
+    let mut escaped = Vec::with_capacity(body.len() + count * (REFERENCE.len() - 1));
+    for chunk in body.split_inclusive(|&byte| byte == b'\r') {
+        if let Some(text) = chunk.strip_suffix(b"\r") {
+            escaped.extend_from_slice(text);
+            escaped.extend_from_slice(REFERENCE);
+        } else {
+            escaped.extend_from_slice(chunk);
+        }
+    }
+    *response.body_mut() = Body::from(escaped);
+    // Hyper computes Content-Length from the new buffered body.
+    response.headers_mut().remove(CONTENT_LENGTH);
+    Ok(response)
 }
 
 fn list_text(value: &str, url_encoded: bool) -> S3Result<String> {
@@ -728,12 +773,17 @@ fn list_text(value: &str, url_encoded: bool) -> S3Result<String> {
     if url_encoded {
         return Ok(utf8_percent_encode(value, ENCODE).to_string());
     }
-    // XML 1.0 cannot represent all S3 keys. The serializer also emits a
-    // literal CR, which XML readers normalize. Require URL encoding for those.
-    if value.chars().any(|ch| !matches!(ch, '\t' | '\n' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')) {
-        return Err(s3_error!(InvalidArgument, "Use encoding-type=url for these keys"));
+    if !is_xml_text(value) {
+        return Err(s3_error!(
+            InvalidArgument,
+            "Use encoding-type=url for these keys"
+        ));
     }
     Ok(value.to_owned())
+}
+
+fn is_xml_text(value: &str) -> bool {
+    value.chars().all(|ch| matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
 }
 
 const LIST_TOKEN_VERSION: u8 = 1;

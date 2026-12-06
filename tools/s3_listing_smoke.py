@@ -204,6 +204,44 @@ def exercise(binary, aws, directory):
         xml = raw(f"/{bucket}?list-type=2&prefix=space")
         assert xml.tag == f'{{{namespace["s3"]}}}ListBucketResult'
         assert xml.findtext("s3:Contents/s3:Key", namespaces=namespace) == special
+
+        cr_prefix = "carriage\r"
+        cr_key = cr_prefix + "&\r\n&#13;"
+        cr_group = cr_prefix + "z\r/"
+        cr_start = cr_prefix + "!"
+        def find_text(xml, path):
+            return xml.findtext(path, namespaces=namespace)
+
+        sdk.put_object(Bucket=bucket, Key=cr_group + "child", Body=payload)
+        xml = raw(f"/{bucket}?list-type=2&prefix=carriage&delimiter=%2F")
+        assert find_text(xml, "s3:CommonPrefixes/s3:Prefix") == cr_group
+        sdk.put_object(Bucket=bucket, Key=cr_key, Body=payload)
+        xml = raw(f"/{bucket}?list-type=2&prefix=carriage&max-keys=1")
+        assert find_text(xml, "s3:Contents/s3:Key") == cr_key
+        xml = raw(f"/{bucket}?list-type=2&prefix=carriage%0D&max-keys=0")
+        assert find_text(xml, "s3:Prefix") == cr_prefix
+        xml = raw(f"/{bucket}?list-type=2&start-after=carriage%0D%21&max-keys=0")
+        assert find_text(xml, "s3:StartAfter") == cr_start
+
+        cr_query = (
+            f"/{bucket}?list-type=2&prefix=carriage%0D&start-after=carriage%0D%21"
+            "&delimiter=%2F&max-keys=1"
+        )
+        xml = raw(cr_query)
+        assert find_text(xml, "s3:Contents/s3:Key") == cr_key
+        assert find_text(xml, "s3:Prefix") == cr_prefix
+        assert find_text(xml, "s3:StartAfter") == cr_start
+        assert find_text(xml, "s3:IsTruncated") == "true"
+        cr_token = find_text(xml, "s3:NextContinuationToken")
+        xml = raw(f"{cr_query}&continuation-token={cr_token}")
+        assert find_text(xml, "s3:ContinuationToken") == cr_token
+        assert find_text(xml, "s3:CommonPrefixes/s3:Prefix") == cr_group
+        assert find_text(xml, "s3:IsTruncated") == "false"
+        xml = raw(f"{cr_query}&encoding-type=url")
+        assert find_text(xml, "s3:Contents/s3:Key") == "carriage%0D%26%0D%0A%26%2313%3B"
+        assert find_text(xml, "s3:Prefix") == "carriage%0D"
+        assert find_text(xml, "s3:StartAfter") == "carriage%0D%21"
+
         sdk.put_object(Bucket=bucket, Key=control, Body=b"")
         assert keys(sdk.list_objects_v2(Bucket=bucket, Prefix="control")) == [control]
         xml = raw(f"/{bucket}?list-type=2&prefix=control&encoding-type=url")

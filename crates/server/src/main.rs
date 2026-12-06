@@ -295,7 +295,8 @@ async fn handle(
                     .into_std_error()
                     .downcast::<S3Error>()
                     .map_or_else(|_| S3ErrorCode::InternalError.into(), |error| *error)
-            }),
+            })
+            .and_then(gateway::escape_listing_carriage_returns),
         Err(error) => Err(error),
     };
     let response = result.unwrap_or_else(|error| {

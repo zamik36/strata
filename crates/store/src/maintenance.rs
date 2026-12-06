@@ -88,7 +88,7 @@ pub fn export(source: &Path, new_dest: &Path) -> Result<(), Error> {
         Some(&budget),
     )?;
     let catalog_digest = if version < SCHEMA_VERSION {
-        upgrade_staged_catalog(&catalog_path, &input_generations)?;
+        upgrade_staged_catalog(&catalog_path, &input_generations, version, Some(&budget))?;
         let file = open_file(&catalog_path)?;
         let len = file.metadata()?.len();
         let mut hasher = blake3::Hasher::new();
@@ -206,7 +206,10 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
     }
 
     if version < SCHEMA_VERSION {
-        upgrade_staged_catalog(&catalog_path, &input_generations)?;
+        upgrade_staged_catalog(&catalog_path, &input_generations, version, None)?;
+    } else {
+        let catalog = open_existing_catalog(&catalog_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        finish_staged_catalog(&catalog_path, catalog)?;
     }
     File::create_new(stage.path().join(LOCK_FILE))?.sync_all()?;
     publish(stage, &dest, None)
@@ -319,11 +322,69 @@ impl Object {
     }
 }
 
-fn upgrade_staged_catalog(path: &Path, input_generations: &Path) -> Result<(), Error> {
-    // Let SQLite checkpoint on close before hashing or publishing the catalog.
-    crate::open_catalog(path, input_generations)?
-        .close()
-        .map_err(|(_, error)| error)?;
+fn upgrade_staged_catalog(
+    path: &Path,
+    input_generations: &Path,
+    version: i32,
+    budget: Option<&SpaceBudget>,
+) -> Result<(), Error> {
+    let root = path.parent().expect("catalog in staging directory");
+    // The checkpointed copy may open an empty WAL during the mode switch.
+    // Exclusive locking uses a heap WAL index, and MEMORY keeps the header
+    // change's rollback journal off disk.
+    staging_metadata(root, budget, || Ok(()))?;
+    let mut catalog = open_existing_catalog(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    catalog.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    let mode: String =
+        catalog.pragma_update_and_check(None, "journal_mode", "MEMORY", |r| r.get(0))?;
+    if mode != "memory" {
+        return Err(invalid_data("could not leave WAL mode in staging catalog"));
+    }
+    if check_catalog_version(&catalog)? != version {
+        return Err(Error::IncompatibleCatalog);
+    }
+    check_catalog_schema(&catalog, version)?;
+    catalog.pragma_update(None, "temp_store", "MEMORY")?;
+    catalog.pragma_update(None, "synchronous", "FULL")?;
+    // A failed migration discards the entire private directory. Turn off
+    // journaling so the only file that can grow is the page-limited catalog.
+    let mode: String =
+        catalog.pragma_update_and_check(None, "journal_mode", "OFF", |r| r.get(0))?;
+    if mode != "off" {
+        return Err(invalid_data(
+            "could not disable journaling in staging catalog",
+        ));
+    }
+    if let Some(budget) = budget {
+        let growth = budget.file_growth_limit(root)?;
+        let page_size: u64 = catalog.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        let pages: u64 = catalog.pragma_query_value(None, "page_count", |r| r.get(0))?;
+        let limit = pages
+            .saturating_add(growth / page_size)
+            .min(u64::from(u32::MAX - 1));
+        let actual: u64 =
+            catalog.pragma_update_and_check(None, "max_page_count", limit, |r| r.get(0))?;
+        if actual > limit {
+            return Err(invalid_data("could not limit staging catalog page count"));
+        }
+    }
+    let transaction = catalog.transaction()?;
+    crate::upgrade_catalog(&transaction, version, Some(input_generations))?;
+    transaction.commit()?;
+    finish_staged_catalog(path, catalog)
+}
+
+fn finish_staged_catalog(path: &Path, catalog: Connection) -> Result<(), Error> {
+    // Offline export can run immediately after restore, before Store::open.
+    // Its checkpoint requires the catalog header to advertise WAL mode.
+    let mode: String =
+        catalog.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    if mode != "wal" {
+        return Err(invalid_data(
+            "could not restore WAL mode in staging catalog",
+        ));
+    }
+    catalog.close().map_err(|(_, error)| error)?;
     clear_catalog_sidecars(path)?;
     OpenOptions::new().write(true).open(path)?.sync_all()?;
     Ok(())

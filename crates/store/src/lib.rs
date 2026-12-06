@@ -11,7 +11,7 @@
 //! matching user versions. `schema.sql` defines v1. V2 adds optional HTTP
 //! Content-Encoding metadata to each object. V3 adds `last_modified`, a
 //! non-null signed integer of whole seconds since the Unix epoch (UTC years
-//! 0001 through 9999). Bucket names and object keys are exact
+//! 1601 through 9999). Bucket names and object keys are exact
 //! UTF-8 bytes stored as BLOBs. Each object row refers to a 16-byte
 //! generation ID. The lowercase hex ID followed by `.gen` is the basename of
 //! a [strata-generation] file. The ETag column stores the raw 16-byte MD5 of
@@ -71,8 +71,8 @@ const ADD_CONTENT_ENCODING: &str = "ALTER TABLE objects ADD COLUMN content_encod
 // SQLite requires a default when adding a NOT NULL column to an existing table.
 // The migration fills every row and all PUTs set this column explicitly.
 const ADD_LAST_MODIFIED: &str = "ALTER TABLE objects ADD COLUMN last_modified INTEGER NOT NULL
-    DEFAULT 0 CHECK (last_modified BETWEEN -62135596800 AND 253402300799)";
-const LAST_MODIFIED_SECONDS: std::ops::RangeInclusive<i64> = -62_135_596_800..=253_402_300_799;
+    DEFAULT 0 CHECK (last_modified BETWEEN -11644473600 AND 253402300799)";
+const LAST_MODIFIED_SECONDS: std::ops::RangeInclusive<i64> = -11_644_473_600..=253_402_300_799;
 const CATALOG_FILE: &str = "catalog.sqlite3";
 const LOCK_FILE: &str = "writer.lock";
 const GENERATIONS_DIR: &str = "generations";
@@ -184,13 +184,12 @@ pub struct ObjectMeta {
     /// Lowercase MD5 hex without quotes.
     pub etag: String,
     pub content_type: Option<String>,
-    /// Publication wall time at whole-second precision, or the migrated legacy mtime.
-    pub last_modified: SystemTime,
 }
 
 /// An open generation, independent of subsequent PUT or DELETE calls.
 pub struct ObjectReader {
     pub meta: ObjectMeta,
+    last_modified: SystemTime,
     content_encoding: Option<String>,
     generation: Generation<File>,
 }
@@ -204,6 +203,11 @@ impl fmt::Debug for ObjectReader {
 }
 
 impl ObjectReader {
+    /// Publication time at whole-second precision, or the migrated generation's mtime.
+    pub fn last_modified(&self) -> SystemTime {
+        self.last_modified
+    }
+
     /// Returns the optional HTTP content codings recorded with this generation.
     pub fn content_encoding(&self) -> Option<&str> {
         self.content_encoding.as_deref()
@@ -309,9 +313,7 @@ impl Store {
         let writer_lock = WriterLock::acquire(writer_lock)?;
 
         let generations = root.join(GENERATIONS_DIR);
-        let catalog = open_catalog(&root.join(CATALOG_FILE), &generations)?;
-        remove_interrupted_uploads(&generations)?;
-        sync_dir(&root)?;
+        let catalog = open_catalog(&root, &generations)?;
 
         Ok(Self {
             catalog: Mutex::new(catalog),
@@ -481,9 +483,8 @@ impl Store {
         storage_boundary!("put.file_sync");
         file.as_file().sync_all()?;
 
-        let publish = |catalog: &Connection| -> Result<SystemTime, Error> {
+        let publish = |catalog: &Connection| -> Result<(), Error> {
             let seconds = unix_seconds(SystemTime::now())?;
-            let last_modified = last_modified_time(seconds)?;
             catalog.execute(
                 "INSERT INTO objects (bucket, key, generation, len, etag, content_type, content_encoding, last_modified)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -501,36 +502,34 @@ impl Store {
                     seconds
                 ],
             )?;
-            Ok(last_modified)
+            Ok(())
         };
 
         // Finish filesystem staging before acquiring the catalog for publication.
         let generation = self.persist_generation(file, id)?;
-        let last_modified = if let Some(condition) = &put.condition {
+        if let Some(condition) = &put.condition {
             let mut unpublished = TempPath::try_from_path(generation)?;
             self.sync_generation_dir()?;
             let mut catalog = self.catalog()?;
             let tx = catalog.transaction_with_behavior(TransactionBehavior::Immediate)?;
             condition.check(&tx, bucket, key)?;
-            let last_modified = publish(&tx)?;
+            publish(&tx)?;
             storage_boundary!("put.before_commit");
             // A commit error can be ambiguous. GC reconciles retained files with the catalog.
             unpublished.disable_cleanup(true);
             tx.commit()?;
-            last_modified
         } else {
             self.sync_generation_dir()?;
             let catalog = self.catalog()?;
             storage_boundary!("put.before_commit");
-            publish(&catalog)?
-        };
+            publish(&catalog)?;
+        }
 
         storage_boundary!("put.after_commit");
         Ok(ObjectMeta {
             len,
             etag: format!("{etag:x}"),
             content_type: content_type.map(str::to_owned),
-            last_modified,
         })
     }
 
@@ -604,10 +603,10 @@ impl Store {
             len,
             etag: format!("{:x}", md5::Digest(etag)),
             content_type,
-            last_modified,
         };
         Ok(ObjectReader {
             meta,
+            last_modified,
             content_encoding,
             generation,
         })
@@ -749,6 +748,7 @@ fn remove_interrupted_uploads(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name().to_str().is_some_and(is_put_temp) && entry.file_type()?.is_file() {
+            storage_boundary!("catalog.before_stale_upload_remove");
             fs::remove_file(entry.path())?;
             removed = true;
         }
@@ -759,9 +759,11 @@ fn remove_interrupted_uploads(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn open_catalog(path: &Path, generations: &Path) -> Result<Connection, Error> {
-    let mut catalog =
-        Connection::open_with_flags(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+fn open_catalog(root: &Path, generations: &Path) -> Result<Connection, Error> {
+    let mut catalog = Connection::open_with_flags(
+        root.join(CATALOG_FILE),
+        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     let application_id: i32 = catalog.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i32 = catalog.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let initialize = match (application_id, version) {
@@ -800,24 +802,40 @@ fn open_catalog(path: &Path, generations: &Path) -> Result<Connection, Error> {
         );
     }
 
+    let finish_startup = || -> io::Result<()> {
+        remove_interrupted_uploads(generations)?;
+        sync_dir(root)
+    };
     if version < SCHEMA_VERSION {
         let transaction = catalog.transaction()?;
         if initialize {
             transaction.execute_batch(include_str!("schema.sql"))?;
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
         }
-        if version < CONTENT_ENCODING_SCHEMA_VERSION {
-            transaction.execute(ADD_CONTENT_ENCODING, [])?;
-        }
-        transaction.execute(ADD_LAST_MODIFIED, [])?;
-        if !initialize {
-            backfill_last_modified(&transaction, generations)?;
-        }
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        upgrade_catalog(&transaction, version, (!initialize).then_some(generations))?;
+        finish_startup()?;
         storage_boundary!("catalog.before_upgrade_commit");
         transaction.commit()?;
+    } else {
+        finish_startup()?;
     }
     Ok(catalog)
+}
+
+fn upgrade_catalog(
+    transaction: &rusqlite::Transaction<'_>,
+    version: i32,
+    generations: Option<&Path>,
+) -> Result<(), Error> {
+    if version < CONTENT_ENCODING_SCHEMA_VERSION {
+        transaction.execute(ADD_CONTENT_ENCODING, [])?;
+    }
+    transaction.execute(ADD_LAST_MODIFIED, [])?;
+    if let Some(generations) = generations {
+        backfill_last_modified(transaction, generations)?;
+    }
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
 }
 
 fn backfill_last_modified(catalog: &Connection, generations: &Path) -> Result<(), Error> {
