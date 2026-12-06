@@ -1,11 +1,12 @@
 mod access;
 mod gateway;
 mod metrics;
+mod request_id;
 mod tls;
 
 use std::convert::Infallible;
 use std::env;
-use std::io;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -29,7 +30,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 
 const USAGE: &str = "Usage: strata-server --data-dir DIR --listen 127.0.0.1:PORT \
-    [--tls-cert PEM --tls-key PEM] [--bucket-keys FILE] [--metrics-listen SOCKET_ADDR]";
+    [--tls-cert PEM --tls-key PEM] [--bucket-keys FILE] [--metrics-listen SOCKET_ADDR] [--log-requests]";
 const MAX_CONNECTIONS: usize = 16;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -44,6 +45,7 @@ struct Args {
     metrics_listen: Option<SocketAddr>,
     tls: Option<tls::Files>,
     bucket_keys: Option<PathBuf>,
+    log_requests: bool,
 }
 
 impl Args {
@@ -55,6 +57,7 @@ impl Args {
         let mut cert = None;
         let mut key = None;
         let mut bucket_keys = None;
+        let mut log_requests = false;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => return Ok(None),
@@ -96,6 +99,7 @@ impl Args {
                 Some("--bucket-keys") if bucket_keys.is_none() => {
                     bucket_keys = Some(PathBuf::from(args.next().ok_or(USAGE)?));
                 }
+                Some("--log-requests") if !log_requests => log_requests = true,
                 _ => return Err(USAGE),
             }
         }
@@ -113,6 +117,7 @@ impl Args {
             metrics_listen,
             tls,
             bucket_keys,
+            log_requests,
         }))
     }
 }
@@ -129,9 +134,25 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            report_failure(error.to_string());
             ExitCode::FAILURE
         }
+    }
+}
+
+fn report_failure(message: String) {
+    // stderr may be blocked in the diagnostic writer. On this terminal path
+    // allow time to print the error without making process exit depend on it.
+    let (done, completion) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .name("strata-fatal-log".into())
+        .spawn(move || {
+            let _ = writeln!(io::stderr().lock(), "{message}");
+            let _ = done.send(());
+        })
+        .is_ok()
+    {
+        let _ = completion.recv_timeout(Duration::from_millis(250));
     }
 }
 
@@ -140,6 +161,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{USAGE}");
         return Ok(());
     };
+    let request_ids = request_id::RequestIds::new(args.log_requests)?;
     let tls = args.tls.map(tls::Files::load).transpose()?;
     let (auth, keys) = access::BucketKeys::load(
         credential("AWS_ACCESS_KEY_ID")?,
@@ -161,11 +183,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(metrics_listener) = metrics_listener {
         let metrics = Arc::new(metrics::Metrics::default());
         tokio::select! {
-            result = serve(listener, service, tls, Some(metrics.clone())) => result?,
+            result = serve(listener, service, tls, Some(metrics.clone()), request_ids) => result?,
             result = metrics::serve(metrics_listener, metrics) => result?,
         }
     } else {
-        serve(listener, service, tls, None).await?;
+        serve(listener, service, tls, None, request_ids).await?;
     }
     Ok(())
 }
@@ -175,6 +197,7 @@ async fn serve(
     service: S3Service,
     tls: Option<TlsAcceptor>,
     metrics: Option<Arc<metrics::Metrics>>,
+    request_ids: request_id::RequestIds,
 ) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
@@ -189,14 +212,24 @@ async fn serve(
         let service = service.clone();
         let tls = tls.clone();
         let metrics = metrics.clone();
+        let request_ids = request_ids.clone();
         tokio::spawn(async move {
             let _ = timeout_at(deadline, async {
                 if let Some(acceptor) = tls {
                     if let Ok(Ok(stream)) = timeout(HEADER_TIMEOUT, acceptor.accept(socket)).await {
-                        serve_http(stream, service, slot, true, metrics.as_deref()).await;
+                        serve_http(stream, service, slot, true, metrics.as_deref(), request_ids)
+                            .await;
                     }
                 } else {
-                    serve_http(socket, service, slot, false, metrics.as_deref()).await;
+                    serve_http(
+                        socket,
+                        service,
+                        slot,
+                        false,
+                        metrics.as_deref(),
+                        request_ids,
+                    )
+                    .await;
                 }
             })
             .await;
@@ -210,10 +243,11 @@ async fn serve_http(
     slot: ConnectionSlot,
     native_tls: bool,
     metrics: Option<&metrics::Metrics>,
+    request_ids: request_id::RequestIds,
 ) {
     let handler = service_fn(|mut request: Request<Incoming>| {
         request.extensions_mut().insert(slot.clone());
-        handle(service.clone(), request, native_tls, metrics)
+        handle(service.clone(), request, native_tls, metrics, &request_ids)
     });
     let mut http = http1::Builder::new();
     http.keep_alive(false)
@@ -283,7 +317,9 @@ async fn handle(
     request: Request<Incoming>,
     native_tls: bool,
     metrics: Option<&metrics::Metrics>,
+    request_ids: &request_id::RequestIds,
 ) -> Result<HttpResponse, Infallible> {
+    let id = request_ids.next();
     let observation = metrics.map(|metrics| metrics.start(request.method()));
     let head = request.method() == Method::HEAD;
     let result = match check_transport(&request, native_tls) {
@@ -299,17 +335,26 @@ async fn handle(
             .and_then(gateway::escape_listing_carriage_returns),
         Err(error) => Err(error),
     };
-    let response = result.unwrap_or_else(|error| {
-        let mut response = error.to_http_response().unwrap_or_else(|_| {
-            let mut response = HttpResponse::new(Body::empty());
-            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    let mut response = result
+        .map(|mut response| {
+            if !head {
+                request_id::annotate_serialized_error(&mut response, &id);
+            }
+            response
+        })
+        .unwrap_or_else(|mut error| {
+            error.set_request_id(id.as_str());
+            let mut response = error.to_http_response().unwrap_or_else(|_| {
+                let mut response = HttpResponse::new(Body::empty());
+                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                response
+            });
+            if head {
+                *response.body_mut() = Body::empty();
+            }
             response
         });
-        if head {
-            *response.body_mut() = Body::empty();
-        }
-        response
-    });
+    request_ids.finish(&mut response, &id);
     if let Some(observation) = observation {
         observation.record(response.status());
     }
