@@ -38,3 +38,22 @@ jobs:
       - name: Verify native HTTPS with a temporary CA
         shell: bash
         run: python tools/s3_tls_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        working-directory: ${{ runner.temp }}
+        run: cargo +stable install --locked --version '=0.22.2' cargo-audit
+      - name: Audit Cargo.lock against RustSec
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          cargo +stable audit --version
+          # Fetch explicitly so a network failure stops the job before the audit.
+          git clone --depth 1 https://github.com/RustSec/advisory-db.git advisory-db
+          git -C advisory-db log -1 --format='RustSec DB %H (%cI)'
+          cargo +stable audit --no-fetch --db advisory-db --file "$GITHUB_WORKSPACE/Cargo.lock"
