@@ -6,7 +6,7 @@ use std::ops::Range as ByteRange;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64_simd::URL_SAFE_NO_PAD;
+use base64_simd::{STANDARD, URL_SAFE_NO_PAD};
 use futures_util::{StreamExt, stream};
 use hyper::body::Bytes;
 use hyper::header::{
@@ -18,7 +18,7 @@ use s3s::access::{S3Access, S3AccessContext};
 use s3s::auth::{Credentials, SimpleAuth};
 use s3s::checksum::ChecksumHasher;
 use s3s::config::{S3Config, StaticConfigProvider};
-use s3s::crypto::{Checksum, Md5};
+use s3s::crypto::{Checksum, Crc32, Crc64Nvme, Md5};
 use s3s::dto::{
     Bucket, CommonPrefix, CreateBucketInput, CreateBucketOutput, DeleteBucketInput,
     DeleteBucketOutput, DeleteObjectInput, DeleteObjectOutput, ETag, ETagCondition, EncodingType,
@@ -26,7 +26,10 @@ use s3s::dto::{
     HeadObjectOutput, ListBucketsInput, ListBucketsOutput, ListObjectsV2Input, ListObjectsV2Output,
     Object, ObjectStorageClass, Owner, PutObjectInput, PutObjectOutput, Range, StreamingBlob,
 };
-use s3s::header::X_AMZ_CONTENT_SHA256;
+use s3s::header::{
+    X_AMZ_CHECKSUM_CRC32, X_AMZ_CHECKSUM_CRC64NVME, X_AMZ_CONTENT_SHA256,
+    X_AMZ_SDK_CHECKSUM_ALGORITHM,
+};
 use s3s::path::check_bucket_name;
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::stream::upload_stream::UploadStreamError;
@@ -94,6 +97,9 @@ impl S3Access for LocalProfile {
                 "content-md5",
                 "if-match",
                 "if-none-match",
+                "x-amz-checksum-crc32",
+                "x-amz-checksum-crc64nvme",
+                "x-amz-sdk-checksum-algorithm",
             ],
             "GetObject" | "HeadObject" => &["range", "if-match", "if-none-match"],
             "CreateBucket" | "HeadBucket" | "DeleteBucket" | "DeleteObject" | "ListBuckets"
@@ -150,6 +156,20 @@ impl S3Access for LocalProfile {
                     NotImplemented,
                     "AWS streaming uploads are unsupported"
                 ));
+            }
+            let crc32 = headers.get(&X_AMZ_CHECKSUM_CRC32);
+            let crc64 = headers.get(&X_AMZ_CHECKSUM_CRC64NVME);
+            let algorithm = headers.get(&X_AMZ_SDK_CHECKSUM_ALGORITHM);
+            match (crc32, crc64, algorithm.map(HeaderValue::as_bytes)) {
+                (None, None, None) => {}
+                (Some(value), None, None | Some(b"CRC32")) => check_crc_header(value, 4)?,
+                (None, Some(value), None | Some(b"CRC64NVME")) => check_crc_header(value, 8)?,
+                _ => {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "Specify exactly one supported CRC matching the SDK checksum algorithm"
+                    ));
+                }
             }
             if let Some(value) = headers.get(CONTENT_ENCODING) {
                 validate_content_encoding(value.as_bytes()).map_err(store_error)?;
@@ -406,7 +426,13 @@ impl S3 for Gateway {
         })
         .await?;
         let stream = input.body.ok_or(S3ErrorCode::IncompleteBody)?;
-        let body = read_upload(stream, size).await?;
+        let mut hasher = ChecksumHasher {
+            crc32: input.checksum_crc32.as_ref().map(|_| Crc32::new()),
+            crc64nvme: input.checksum_crc64nvme.as_ref().map(|_| Crc64Nvme::new()),
+            ..Default::default()
+        };
+        let body = read_upload(stream, size, &mut hasher).await?;
+        let crc = hasher.finalize();
 
         blocking(slot, move || {
             if let Some(expected) = input.content_md5 {
@@ -422,6 +448,14 @@ impl S3 for Gateway {
                     ));
                 }
             }
+            if crc.checksum_crc32 != input.checksum_crc32
+                || crc.checksum_crc64nvme != input.checksum_crc64nvme
+            {
+                return Err(s3_error!(
+                    BadDigest,
+                    "The CRC digest does not match the body"
+                ));
+            }
             let meta = upload
                 .finish_with_content_encoding(
                     body.as_slice(),
@@ -431,6 +465,8 @@ impl S3 for Gateway {
                 .map_err(store_error)?;
             Ok(S3Response::new(PutObjectOutput {
                 e_tag: Some(ETag::Strong(meta.etag)),
+                checksum_crc32: crc.checksum_crc32,
+                checksum_crc64nvme: crc.checksum_crc64nvme,
                 ..Default::default()
             }))
         })
@@ -931,7 +967,26 @@ fn store_error(error: StoreError) -> S3Error {
     S3Error::with_source(code, Box::new(error))
 }
 
-async fn read_upload(mut stream: StreamingBlob, size: usize) -> S3Result<Vec<u8>> {
+fn check_crc_header(value: &HeaderValue, width: usize) -> S3Result<()> {
+    let bytes = value.as_bytes();
+    if bytes.len() == width.div_ceil(3) * 4
+        && let Ok(decoded) = STANDARD.decode_to_vec(bytes)
+        && decoded.len() == width
+        && STANDARD.encode_to_string(&decoded).as_bytes() == bytes
+    {
+        return Ok(());
+    }
+    Err(s3_error!(
+        BadDigest,
+        "Expected a canonical base64 CRC digest"
+    ))
+}
+
+async fn read_upload(
+    mut stream: StreamingBlob,
+    size: usize,
+    hasher: &mut ChecksumHasher,
+) -> S3Result<Vec<u8>> {
     if size > MAX_REQUEST_BYTES {
         return Err(S3ErrorCode::EntityTooLarge.into());
     }
@@ -942,6 +997,7 @@ async fn read_upload(mut stream: StreamingBlob, size: usize) -> S3Result<Vec<u8>
         if chunk.len() > size - body.len() {
             return Err(S3ErrorCode::IncompleteBody.into());
         }
+        hasher.update(&chunk);
         body.extend_from_slice(&chunk);
     }
     if body.len() != size {

@@ -89,7 +89,46 @@ def cli_put(aws, endpoint, upload, env):
         match = re.search(rf"'({field})': b?'([^']*)'", header_line, re.IGNORECASE)
         if match:
             headers[field] = match[2]
-    return {**describe(headers), "status": int(statuses[0])}
+    status = int(statuses[0])
+    if (result.returncode == 0) != (status == 200):
+        raise RuntimeError(f"CLI exit {result.returncode} disagrees with PUT status {status}")
+    return {"prepared_headers": describe(headers), "status": status}
+
+
+def check_header_crc(sdk):
+    # CRC-32/ISO-HDLC and CRC-64/NVME catalogue check values, in network byte order.
+    vectors = (
+        ("CRC32", b"", "AAAAAA=="),
+        ("CRC32", b"123456789", "y/Q5Jg=="),
+        ("CRC64NVME", b"", "AAAAAAAAAAA="),
+        ("CRC64NVME", b"123456789", "rosUhgp5mIg="),
+    )
+    for algorithm, payload, digest in vectors:
+        field = f"Checksum{algorithm}"
+        options = {"ChecksumAlgorithm": algorithm} if payload else {}
+        result = sdk.put_object(Bucket=BUCKET, Key=algorithm, Body=payload,
+                                **{field: digest}, **options)
+        if result.get(field) != digest:
+            raise RuntimeError(f"{algorithm} PUT response missing the verified digest")
+    for options, code in (
+        ({"ChecksumCRC32": "AAAAAA=="}, "BadDigest"),
+        ({"ChecksumCRC64NVME": "AAAAAAAAAAA="}, "BadDigest"),
+        ({"ChecksumCRC32": "y/Q5Jh=="}, "BadDigest"),
+        ({"ChecksumCRC32": "y/Q5Jg==", "ChecksumCRC64NVME": "rosUhgp5mIg="}, "InvalidRequest"),
+        ({"ChecksumCRC32": "y/Q5Jg==", "ChecksumAlgorithm": "CRC64NVME"}, "InvalidRequest"),
+        ({"ChecksumSHA256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}, "NotImplemented"),
+    ):
+        for key in ("CRC32", "CRC64NVME"):
+            try:
+                sdk.put_object(Bucket=BUCKET, Key=key, Body=b"replacement", **options)
+            except ClientError as error:
+                if error.response["Error"]["Code"] != code:
+                    raise
+            else:
+                raise RuntimeError(f"Expected {code} for {tuple(options)}")
+            with closing(sdk.get_object(Bucket=BUCKET, Key=key)["Body"]) as previous:
+                if previous.read() != b"123456789":
+                    raise RuntimeError(f"Failed PUT replaced {key}")
 
 
 def probe(binary, aws, openssl, directory):
@@ -144,7 +183,12 @@ def probe(binary, aws, openssl, directory):
                         "s3", endpoint_url=endpoint, region_name=REGION, verify=str(ca), config=config,
                     )))
                     if mode == "when_required":
-                        sdk.create_bucket(Bucket=BUCKET)
+                        try:
+                            sdk.create_bucket(Bucket=BUCKET)
+                        except ClientError as error:
+                            status = error.response["ResponseMetadata"]["HTTPStatusCode"]
+                            raise RuntimeError(f"CreateBucket failed with HTTP {status}") from None
+                        check_header_crc(sdk)
                     observed = []
                     sdk.meta.events.register("before-send.s3.PutObject", lambda request, **_:
                                              observed.append(describe(request.headers)))
@@ -154,11 +198,12 @@ def probe(binary, aws, openssl, directory):
                         response = error.response
                     status = response["ResponseMetadata"]["HTTPStatusCode"]
                     sdk_result, = observed
-                for client, result in (("boto3", {**sdk_result, "status": status}),
+                for client, result in (("boto3", {"prepared_headers": sdk_result, "status": status}),
                                        ("aws-cli", cli_put(aws, endpoint, upload, cli_env))):
                     print(json.dumps({"client": client, "transport": scheme, "mode": mode, **result}))
-                    if mode == "when_required" and result["status"] != 200:
-                        raise RuntimeError(f"{client} {scheme} baseline failed")
+                    expected = 501 if scheme == "https" and mode == "default" else 200
+                    if result["status"] != expected:
+                        raise RuntimeError(f"{client} {scheme} {mode} expected HTTP {expected}")
 
 
 if __name__ == "__main__":

@@ -56,7 +56,7 @@ jobs:
           database="$(mktemp -d)/advisory-db"
           result=0
           cargo +stable audit --db "$database" --file "$GITHUB_WORKSPACE/Cargo.lock" || result=$?
-          if [[ -d "$database/.git" ]]; then
+          if git -C "$database" rev-parse --verify HEAD >/dev/null 2>&1; then
             git -C "$database" log -1 --format='RustSec DB %H (%cI)'
           fi
           exit "$result"
