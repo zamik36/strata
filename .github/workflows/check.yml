@@ -53,7 +53,10 @@ jobs:
         shell: bash
         run: |
           cargo +stable audit --version
-          # Fetch explicitly so a network failure stops the job before the audit.
-          git clone --depth 1 https://github.com/RustSec/advisory-db.git advisory-db
-          git -C advisory-db log -1 --format='RustSec DB %H (%cI)'
-          cargo +stable audit --no-fetch --db advisory-db --file "$GITHUB_WORKSPACE/Cargo.lock"
+          database="$(mktemp -d)/advisory-db"
+          result=0
+          cargo +stable audit --db "$database" --file "$GITHUB_WORKSPACE/Cargo.lock" || result=$?
+          if [[ -d "$database/.git" ]]; then
+            git -C "$database" log -1 --format='RustSec DB %H (%cI)'
+          fi
+          exit "$result"

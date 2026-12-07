@@ -1,0 +1,171 @@
+"""Probe small PutObject requests against temporary local HTTP and HTTPS Strata servers.
+
+Requires boto3==1.36.0, botocore==1.36.0, AWS CLI 2.23.0, and OpenSSL.
+Example: python tools/s3_checksum_probe.py target/debug/strata-server --aws-cli aws
+"""
+
+import argparse
+from contextlib import ExitStack, closing
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import subprocess
+import tempfile
+from unittest.mock import patch
+
+import boto3
+import botocore
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+from s3_smoke import running_server
+from s3_tls_smoke import REGION, make_certificates
+
+
+ALGORITHMS = ("crc32", "crc32c", "crc64nvme", "sha1", "sha256", "md5")
+CHECKSUM_HEADERS = tuple(f"x-amz-checksum-{name}" for name in ALGORITHMS)
+FIELDS = (
+    "x-amz-sdk-checksum-algorithm", "x-amz-trailer", "x-amz-content-sha256",
+    "transfer-encoding", "content-encoding", "x-amz-decoded-content-length",
+    "content-length", "content-md5", *CHECKSUM_HEADERS,
+)
+MARKERS = {
+    "UNSIGNED-PAYLOAD", "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+    "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+}
+CHECKSUM_SETTINGS = ("AWS_REQUEST_CHECKSUM_CALCULATION", "AWS_RESPONSE_CHECKSUM_VALIDATION")
+BUCKET = "checksum-probe"
+PAYLOAD = b"Strata checksum probe\n"
+
+
+def describe(headers):
+    headers = {
+        key.lower(): value.decode("ascii") if isinstance(value, bytes) else value
+        for key, value in headers.items() if key.lower() in FIELDS
+    }
+
+    def known(name, values):
+        value = headers.get(name)
+        return value if value is None or value in values else "other"
+
+    def length(name):
+        value = headers.get(name)
+        return int(value) if value and value.isascii() and value.isdecimal() else None
+
+    marker = known("x-amz-content-sha256", MARKERS)
+    if marker == "other" and re.fullmatch(r"[a-f0-9]{64}", headers["x-amz-content-sha256"]):
+        marker = "SHA256 digest"
+    return {
+        "checksum_headers": [name for name in (*CHECKSUM_HEADERS, "content-md5") if name in headers],
+        "sdk_algorithm": known("x-amz-sdk-checksum-algorithm", {name.upper() for name in ALGORITHMS}),
+        "declared_trailer": known("x-amz-trailer", CHECKSUM_HEADERS),
+        "payload_marker": marker,
+        "transfer_encoding": known("transfer-encoding", {"chunked", "identity"}),
+        "content_encoding": known("content-encoding", {"aws-chunked", "identity"}),
+        "decoded_content_length": length("x-amz-decoded-content-length"),
+        "content_length": length("content-length"),
+    }
+
+
+def cli_put(aws, endpoint, upload, env):
+    result = subprocess.run(
+        [aws, "--debug", "--no-cli-pager", "--endpoint-url", endpoint, "s3api",
+         "put-object", "--bucket", BUCKET, "--key", "cli", "--body", str(upload)],
+        env=env, capture_output=True, timeout=30,
+    )
+    # Keep debug output in memory and extract only allowlisted fields and HTTP status.
+    trace = result.stderr.decode("utf-8", errors="replace")
+    prepared = [line for line in trace.splitlines()
+                if "Sending http request: <AWSPreparedRequest" in line]
+    statuses = re.findall(r'"PUT /checksum-probe/cli HTTP/1\.[01]" (\d{3})\b', trace)
+    if len(prepared) != 1 or len(statuses) != 1:
+        raise RuntimeError(f"expected one CLI request and response (exit {result.returncode})")
+    header_line = prepared[0].split("headers=", 1)[1]
+    headers = {}
+    for field in FIELDS:
+        match = re.search(rf"'({field})': b?'([^']*)'", header_line, re.IGNORECASE)
+        if match:
+            headers[field] = match[2]
+    return {**describe(headers), "status": int(statuses[0])}
+
+
+def probe(binary, aws, openssl, directory):
+    if (boto3.__version__, botocore.__version__) != ("1.36.0", "1.36.0"):
+        raise RuntimeError("install boto3==1.36.0 and botocore==1.36.0")
+    version = subprocess.run([aws, "--version"], capture_output=True, timeout=15, check=True)
+    if not version.stdout.startswith(b"aws-cli/2.23.0 "):
+        raise RuntimeError("AWS CLI 2.23.0 is required")
+    print("boto3 1.36.0 / botocore 1.36.0 / AWS CLI 2.23.0")
+    make_certificates(openssl, directory)
+    ca = directory / "ca.pem"
+    upload = directory / "payload"
+    upload.write_bytes(PAYLOAD)
+    config = directory / "config"
+    config.write_text("[default]\ns3 =\n    addressing_style = path\n", encoding="ascii")
+    # Isolate test credentials, SDK configuration, and proxy behavior from the host.
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(("AWS_", "BOTO_"))}
+    env.update(
+        AWS_ACCESS_KEY_ID="strata-checksum-probe",
+        AWS_SECRET_ACCESS_KEY=secrets.token_urlsafe(32),
+        AWS_CONFIG_FILE=str(config),
+        AWS_SHARED_CREDENTIALS_FILE=str(directory / "credentials"),
+        AWS_DEFAULT_REGION=REGION,
+        AWS_CA_BUNDLE=str(ca),
+        AWS_MAX_ATTEMPTS="1",
+        AWS_EC2_METADATA_DISABLED="true",
+        NO_PROXY="localhost,127.0.0.1",
+        no_proxy="localhost,127.0.0.1",
+    )
+
+    for scheme in ("http", "https"):
+        with socket.socket() as available:
+            available.bind(("127.0.0.1", 0))
+            port = available.getsockname()[1]
+        endpoint = f"{scheme}://localhost:{port}"
+        tls = ["--tls-cert", directory / "server.pem", "--tls-key", directory / "server.key"]
+        options = tls if scheme == "https" else []
+        with running_server(binary, directory / scheme, port, env, *options, stderr=subprocess.DEVNULL):
+            for mode in ("when_required", "default"):
+                cli_env = env.copy()
+                settings = {}
+                if mode == "when_required":
+                    cli_env.update(dict.fromkeys(CHECKSUM_SETTINGS, mode))
+                    settings = dict(request_checksum_calculation=mode, response_checksum_validation=mode)
+                config = Config(signature_version="s3v4", s3={"addressing_style": "path"},
+                                proxies={}, connect_timeout=3, read_timeout=10,
+                                retries={"total_max_attempts": 1}, **settings)
+                with ExitStack() as stack:
+                    stack.enter_context(patch.dict(os.environ, cli_env, clear=True))
+                    sdk = stack.enter_context(closing(boto3.session.Session().client(
+                        "s3", endpoint_url=endpoint, region_name=REGION, verify=str(ca), config=config,
+                    )))
+                    if mode == "when_required":
+                        sdk.create_bucket(Bucket=BUCKET)
+                    observed = []
+                    sdk.meta.events.register("before-send.s3.PutObject", lambda request, **_:
+                                             observed.append(describe(request.headers)))
+                    try:
+                        response = sdk.put_object(Bucket=BUCKET, Key="sdk", Body=PAYLOAD)
+                    except ClientError as error:
+                        response = error.response
+                    status = response["ResponseMetadata"]["HTTPStatusCode"]
+                    sdk_result, = observed
+                for client, result in (("boto3", {**sdk_result, "status": status}),
+                                       ("aws-cli", cli_put(aws, endpoint, upload, cli_env))):
+                    print(json.dumps({"client": client, "transport": scheme, "mode": mode, **result}))
+                    if mode == "when_required" and result["status"] != 200:
+                        raise RuntimeError(f"{client} {scheme} baseline failed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--aws-cli", required=True)
+    parser.add_argument("--openssl", default="openssl")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="strata-checksum-") as directory:
+        probe(args.binary.resolve(), args.aws_cli, args.openssl, Path(directory))

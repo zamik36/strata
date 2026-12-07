@@ -14,7 +14,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 percent-encoding = "2"
 s3s = "=0.17.0"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 strata-store = { path = "../store" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = "0.26"
