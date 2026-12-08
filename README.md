@@ -17,7 +17,6 @@ cargo run --locked --release -p strata-server -- --data-dir ./strata-data --list
 Во втором терминале (PowerShell) запишите этот README и прочитайте первые 64 байта:
 
 ```powershell
-$env:AWS_REQUEST_CHECKSUM_CALCULATION = 'when_required'
 $env:AWS_RESPONSE_CHECKSUM_VALIDATION = 'when_required'
 $env:AWS_DEFAULT_REGION = 'us-east-1'
 $endpoint = 'http://127.0.0.1:3900'
@@ -27,7 +26,7 @@ aws --endpoint-url $endpoint s3 ls s3://demo-bucket/
 aws --endpoint-url $endpoint s3api get-object --bucket demo-bucket --key readme --range bytes=0-63 first64.bin
 ```
 
-Сервер принимает single-part PUT с известной длиной до 16 МиБ. Список операций, ограничения метаданных и настройки клиентов приведены в [профиле S3](docs/S3.md).
+Сервер принимает single-part PUT до 16 МиБ. В HTTPS-загрузке boto3 1.36.0 и AWS CLI 2.23.0 могут использовать свои обычные настройки checksum. Для команд чтения в этом примере сохраните `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required`. [Поддерживаемые операции и настройки](docs/S3.md)
 
 ### Запуск с HTTPS
 

@@ -21,7 +21,7 @@ import botocore
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from s3_smoke import expect_error, running_server
+from s3_smoke import expect_error, read, running_server
 from s3_tls_smoke import REGION, make_certificates
 
 
@@ -38,7 +38,11 @@ MARKERS = {
 }
 CHECKSUM_SETTINGS = ("AWS_REQUEST_CHECKSUM_CALCULATION", "AWS_RESPONSE_CHECKSUM_VALIDATION")
 BUCKET = "checksum-probe"
-PAYLOAD = b"Strata checksum probe\n"
+PAYLOAD = b"123456789"
+DEFAULT_CLIENT_CHECKSUMS = {
+    "boto3": ("CRC32", "y/Q5Jg=="),
+    "aws-cli": ("CRC64NVME", "rosUhgp5mIg="),
+}
 
 
 def describe(headers):
@@ -70,10 +74,10 @@ def describe(headers):
     }
 
 
-def cli_put(aws, endpoint, upload, env, context):
+def cli_put(aws, endpoint, key, upload, env, context):
     result = subprocess.run(
-        [aws, "--debug", "--no-cli-pager", "--endpoint-url", endpoint, "s3api",
-         "put-object", "--bucket", BUCKET, "--key", "cli", "--body", str(upload)],
+        [aws, "--debug", "--no-cli-pager", "--output", "json", "--endpoint-url", endpoint, "s3api",
+         "put-object", "--bucket", BUCKET, "--key", key, "--body", str(upload)],
         env=env, capture_output=True, timeout=30,
     )
     # Keep debug output in memory and extract only allowlisted fields and HTTP status.
@@ -81,7 +85,8 @@ def cli_put(aws, endpoint, upload, env, context):
     lines = trace.splitlines()
     prepared = [line for line in lines
                 if "Sending http request: <AWSPreparedRequest" in line]
-    statuses = re.findall(r'"PUT /checksum-probe/cli HTTP/1\.[01]" (\d{3})\b', trace)
+    path = re.escape(f"/{BUCKET}/{key}")
+    statuses = re.findall(rf'"PUT {path} HTTP/1\.[01]" (\d{{3}})\b', trace)
     if len(prepared) != 1 or len(statuses) != 1:
         raise RuntimeError(
             f"{context} expected one prepared request and one HTTP status "
@@ -97,22 +102,41 @@ def cli_put(aws, endpoint, upload, env, context):
     status = int(statuses[0])
     if (result.returncode == 0) != (status == 200):
         raise RuntimeError(f"{context} exit {result.returncode} disagrees with PUT status {status}")
-    if status == 501:
-        # Read the standalone CLI diagnostic. Debug lines and XML may quote it.
-        diagnostics = [line for line in lines if line.startswith("An error occurred (")]
-        if len(diagnostics) != 1 or not re.match(
-            r"An error occurred \(NotImplemented\) when calling the PutObject operation"
-            r"(?: \(reached max retries: \d+\))?:", diagnostics[0],
-        ):
-            raise RuntimeError(f"{context} HTTP 501 expected S3 NotImplemented")
-    return {"prepared_headers": describe(headers), "status": status}
+    response = json.loads(result.stdout) if result.stdout.strip() and status == 200 else {}
+    return describe(headers), status, response
 
 
-def report(client, scheme, mode, result):
-    print(json.dumps({"client": client, "transport": scheme, "mode": mode, **result}), flush=True)
-    expected = 501 if scheme == "https" and mode == "default" else 200
-    if result["status"] != expected:
-        raise RuntimeError(f"{client} {scheme} {mode} expected HTTP {expected}")
+def check_put(client, scheme, mode, headers, status, response):
+    print(json.dumps({"client": client, "transport": scheme, "mode": mode,
+                      "prepared_headers": headers, "status": status}), flush=True)
+    if status != 200:
+        code = response.get("Error", {}).get("Code")
+        raise RuntimeError(f"{client} {scheme} {mode} expected HTTP 200, got {status} ({code})")
+    expected = {
+        "checksum_headers": [],
+        "sdk_algorithm": None,
+        "declared_trailer": None,
+        "payload_marker": "SHA256 digest",
+        "transfer_encoding": None,
+        "content_encoding": None,
+        "decoded_content_length": None,
+        "content_length": len(PAYLOAD),
+    }
+    if mode == "default":
+        algorithm, digest = DEFAULT_CLIENT_CHECKSUMS[client]
+        checksum_header = f"x-amz-checksum-{algorithm.lower()}"
+        expected["sdk_algorithm"] = algorithm
+        if scheme == "https":
+            expected.update(declared_trailer=checksum_header,
+                            payload_marker="STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+                            transfer_encoding="chunked", content_encoding="aws-chunked",
+                            decoded_content_length=len(PAYLOAD), content_length=None)
+        else:
+            expected["checksum_headers"] = [checksum_header]
+        if response.get(f"Checksum{algorithm}") != digest:
+            raise RuntimeError(f"{client} {scheme} PUT response missing the verified {algorithm} digest")
+    if headers != expected:
+        raise RuntimeError(f"{client} {scheme} {mode} expected request profile {expected}")
 
 
 def check_header_crc(sdk):
@@ -205,9 +229,15 @@ def probe(binary, aws, openssl, directory):
                                 retries={"total_max_attempts": 1}, **settings)
                 with ExitStack() as stack:
                     stack.enter_context(patch.dict(os.environ, cli_env, clear=True))
-                    sdk = stack.enter_context(closing(boto3.session.Session().client(
-                        "s3", endpoint_url=endpoint, region_name=REGION, verify=str(ca), config=config,
-                    )))
+                    session = boto3.session.Session()
+
+                    def client(settings):
+                        return stack.enter_context(closing(session.client(
+                            "s3", endpoint_url=endpoint, region_name=REGION,
+                            verify=str(ca), config=settings,
+                        )))
+
+                    sdk = client(config)
                     if mode == "when_required":
                         try:
                             sdk.create_bucket(Bucket=BUCKET)
@@ -218,17 +248,23 @@ def probe(binary, aws, openssl, directory):
                     observed = []
                     sdk.meta.events.register("before-send.s3.PutObject", lambda request, **_:
                                              observed.append(describe(request.headers)))
+                    sdk_key, cli_key = f"sdk-{mode}", f"cli-{mode}"
                     try:
-                        response = sdk.put_object(Bucket=BUCKET, Key="sdk", Body=PAYLOAD)
+                        response = sdk.put_object(Bucket=BUCKET, Key=sdk_key, Body=PAYLOAD)
                     except ClientError as error:
                         response = error.response
                     status = response["ResponseMetadata"]["HTTPStatusCode"]
-                    if status == 501 and response.get("Error", {}).get("Code") != "NotImplemented":
-                        raise RuntimeError(f"boto3 {scheme} {mode} HTTP 501 expected S3 NotImplemented")
-                    sdk_result, = observed
-                report("boto3", scheme, mode, {"prepared_headers": sdk_result, "status": status})
-                result = cli_put(aws, endpoint, upload, cli_env, f"aws-cli {scheme} {mode}")
-                report("aws-cli", scheme, mode, result)
+                    headers, = observed
+                    check_put("boto3", scheme, mode, headers, status, response)
+                    result = cli_put(aws, endpoint, cli_key, upload, cli_env, f"aws-cli {scheme} {mode}")
+                    check_put("aws-cli", scheme, mode, *result)
+                    # Default response validation asks S3 for x-amz-checksum-mode on GET.
+                    reader = sdk if mode == "when_required" else client(
+                        config.merge(Config(response_checksum_validation="when_required"))
+                    )
+                    for key in (sdk_key, cli_key):
+                        if read(reader, {"Bucket": BUCKET, "Key": key})[1] != PAYLOAD:
+                            raise RuntimeError(f"{key} {scheme} {mode} GET differs from uploaded payload")
 
 
 if __name__ == "__main__":

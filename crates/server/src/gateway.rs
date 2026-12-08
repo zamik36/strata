@@ -32,6 +32,7 @@ use s3s::header::{
 };
 use s3s::path::check_bucket_name;
 use s3s::service::{S3Service, S3ServiceBuilder};
+use s3s::stream::aws_chunked_stream::AwsChunkedStreamError;
 use s3s::stream::upload_stream::UploadStreamError;
 use s3s::{
     Body, BodySizeLimitExceeded, HttpResponse, S3, S3Error, S3ErrorCode, S3Request, S3Response,
@@ -47,6 +48,7 @@ use strata_store::{
 
 use crate::ConnectionSlot;
 use crate::access::BucketKeys;
+use crate::trailer::{Algorithm, TrailerUpload};
 
 pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: u64 = 256 * 1024;
@@ -84,11 +86,15 @@ struct OperationSlot {
 #[async_trait]
 impl S3Access for LocalProfile {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+        let trailer = cx.extensions_mut().get::<TrailerUpload>().copied();
         let credentials = cx.credentials().ok_or(S3ErrorCode::AccessDenied)?;
         let operation = cx.s3_op().name();
         let grant = self.0.grant(&credentials.access_key)?;
         if grant.is_some_and(|grant| !grant.permits(operation, cx.s3_path())) {
             return Err(S3ErrorCode::AccessDenied.into());
+        }
+        if trailer.is_some() && operation != "PutObject" {
+            return Err(S3ErrorCode::NotImplemented.into());
         }
         let operation_headers: &[&str] = match operation {
             "PutObject" => &[
@@ -132,7 +138,12 @@ impl S3Access for LocalProfile {
                     | "accept"
                     | "accept-encoding"
                     | "connection"
-            ) || operation_headers.contains(&name.as_str());
+            ) || operation_headers.contains(&name.as_str())
+                || (trailer.is_some()
+                    && matches!(
+                        name.as_str(),
+                        "transfer-encoding" | "x-amz-trailer" | "x-amz-decoded-content-length"
+                    ));
             if !supported {
                 return Err(s3_error!(
                     NotImplemented,
@@ -148,31 +159,24 @@ impl S3Access for LocalProfile {
         }
 
         if operation == "PutObject" {
-            if headers
-                .get(&X_AMZ_CONTENT_SHA256)
-                .is_some_and(|value| value.as_bytes().starts_with(b"STREAMING-"))
-            {
-                return Err(s3_error!(
-                    NotImplemented,
-                    "AWS streaming uploads are unsupported"
-                ));
-            }
-            let crc32 = headers.get(&X_AMZ_CHECKSUM_CRC32);
-            let crc64 = headers.get(&X_AMZ_CHECKSUM_CRC64NVME);
-            let algorithm = headers.get(&X_AMZ_SDK_CHECKSUM_ALGORITHM);
-            match (crc32, crc64, algorithm.map(HeaderValue::as_bytes)) {
-                (None, None, None) => {}
-                (Some(value), None, None | Some(b"CRC32")) => check_crc_header(value, 4)?,
-                (None, Some(value), None | Some(b"CRC64NVME")) => check_crc_header(value, 8)?,
-                _ => {
-                    return Err(s3_error!(
-                        InvalidRequest,
-                        "Specify exactly one supported CRC matching the SDK checksum algorithm"
-                    ));
+            if trailer.is_none() {
+                let crc32 = headers.get(&X_AMZ_CHECKSUM_CRC32);
+                let crc64 = headers.get(&X_AMZ_CHECKSUM_CRC64NVME);
+                let algorithm = headers.get(&X_AMZ_SDK_CHECKSUM_ALGORITHM);
+                match (crc32, crc64, algorithm.map(HeaderValue::as_bytes)) {
+                    (None, None, None) => {}
+                    (Some(value), None, None | Some(b"CRC32")) => check_crc_header(value, 4)?,
+                    (None, Some(value), None | Some(b"CRC64NVME")) => check_crc_header(value, 8)?,
+                    _ => {
+                        return Err(s3_error!(
+                            InvalidRequest,
+                            "Specify exactly one supported CRC matching the SDK checksum algorithm"
+                        ));
+                    }
                 }
-            }
-            if let Some(value) = headers.get(CONTENT_ENCODING) {
-                validate_content_encoding(value.as_bytes()).map_err(store_error)?;
+                if let Some(value) = headers.get(CONTENT_ENCODING) {
+                    validate_content_encoding(value.as_bytes()).map_err(store_error)?;
+                }
             }
             let if_match = headers.get(IF_MATCH).map(|value| value.as_bytes());
             let if_none_match = headers.get(IF_NONE_MATCH).map(|value| value.as_bytes());
@@ -406,11 +410,17 @@ impl S3 for Gateway {
         request: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
         let (store, slot) = self.storage(&request)?;
+        let trailer = request.extensions.get::<TrailerUpload>().copied();
         let input = request.input;
-        let size = input
-            .content_length
-            .ok_or(S3ErrorCode::MissingContentLength)?;
-        let size = usize::try_from(size).map_err(|_| S3ErrorCode::InvalidRequest)?;
+        let size = match trailer {
+            Some(upload) => upload.size,
+            None => {
+                let size = input
+                    .content_length
+                    .ok_or(S3ErrorCode::MissingContentLength)?;
+                usize::try_from(size).map_err(|_| S3ErrorCode::InvalidRequest)?
+            }
+        };
         let upload = blocking(slot.clone(), move || {
             let condition = match (&input.if_match, &input.if_none_match) {
                 (None, None) => None,
@@ -427,12 +437,38 @@ impl S3 for Gateway {
         .await?;
         let stream = input.body.ok_or(S3ErrorCode::IncompleteBody)?;
         let mut hasher = ChecksumHasher {
-            crc32: input.checksum_crc32.as_ref().map(|_| Crc32::new()),
-            crc64nvme: input.checksum_crc64nvme.as_ref().map(|_| Crc64Nvme::new()),
+            crc32: (input.checksum_crc32.is_some()
+                || trailer.is_some_and(|upload| matches!(upload.algorithm, Algorithm::Crc32)))
+            .then(Crc32::new),
+            crc64nvme: (input.checksum_crc64nvme.is_some()
+                || trailer.is_some_and(|upload| matches!(upload.algorithm, Algorithm::Crc64Nvme)))
+            .then(Crc64Nvme::new),
             ..Default::default()
         };
         let body = read_upload(stream, size, &mut hasher).await?;
         let crc = hasher.finalize();
+        let crc_matches = match trailer {
+            Some(upload) => {
+                let headers = request
+                    .trailing_headers
+                    .and_then(|handle| handle.take())
+                    .ok_or(S3ErrorCode::InvalidRequest)?;
+                let digest = headers
+                    .get(upload.algorithm.header())
+                    .filter(|_| headers.len() == 1)
+                    .ok_or(S3ErrorCode::InvalidRequest)?;
+                check_crc_header(digest, upload.algorithm.digest_bytes())?;
+                let calculated = match upload.algorithm {
+                    Algorithm::Crc32 => crc.checksum_crc32.as_deref(),
+                    Algorithm::Crc64Nvme => crc.checksum_crc64nvme.as_deref(),
+                };
+                calculated.is_some_and(|calculated| calculated.as_bytes() == digest.as_bytes())
+            }
+            None => {
+                crc.checksum_crc32 == input.checksum_crc32
+                    && crc.checksum_crc64nvme == input.checksum_crc64nvme
+            }
+        };
 
         blocking(slot, move || {
             if let Some(expected) = input.content_md5 {
@@ -448,9 +484,7 @@ impl S3 for Gateway {
                     ));
                 }
             }
-            if crc.checksum_crc32 != input.checksum_crc32
-                || crc.checksum_crc64nvme != input.checksum_crc64nvme
-            {
+            if !crc_matches {
                 return Err(s3_error!(
                     BadDigest,
                     "The CRC digest does not match the body"
@@ -460,7 +494,10 @@ impl S3 for Gateway {
                 .finish_with_content_encoding(
                     body.as_slice(),
                     input.content_type.as_deref(),
-                    input.content_encoding.as_deref(),
+                    input
+                        .content_encoding
+                        .as_deref()
+                        .filter(|_| trailer.is_none()),
                 )
                 .map_err(store_error)?;
             Ok(S3Response::new(PutObjectOutput {
@@ -1012,6 +1049,12 @@ fn upload_error(error: StdError) -> S3Error {
             UploadStreamError::Underlying(_) => S3ErrorCode::IncompleteBody,
             _ => error.to_s3_error_code(),
         }
+    } else if let Some(AwsChunkedStreamError::Underlying(source)) =
+        error.downcast_ref::<AwsChunkedStreamError>()
+    {
+        source
+            .downcast_ref::<S3Error>()
+            .map_or(S3ErrorCode::IncompleteBody, |error| error.code().clone())
     } else if error.is::<BodySizeLimitExceeded>() {
         S3ErrorCode::EntityTooLarge
     } else {

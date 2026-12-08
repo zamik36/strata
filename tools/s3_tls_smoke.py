@@ -3,7 +3,8 @@
 import argparse
 import base64
 from contextlib import ExitStack, closing
-from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
+from hashlib import sha256
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection, RemoteDisconnected
 import json
 import os
 from pathlib import Path
@@ -130,22 +131,33 @@ def unsigned_put(endpoint, credentials, obj, headers, ca=None):
             return response.status, ElementTree.fromstring(response.read()).findtext("Code")
 
 
-def check_streaming_rejection(endpoint, credentials, obj, ca):
+def trailer_put(endpoint, credentials, obj, ca, chunks, trailers, *,
+                algorithm="crc32", decoded_length=None, layered=True, early_response=False,
+                trailing_bytes=b"", truncate_outer=False):
     def http_chunk(data):
         return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
 
     address = urlsplit(endpoint)
     path = f"/{obj['Bucket']}/{obj['Key']}"
-    body = b"changed"
-    checksum = base64.b64encode(crc32(body).to_bytes(4, "big"))
+    if decoded_length is None:
+        decoded_length = sum(map(len, chunks))
+    trailer_name = f"x-amz-checksum-{algorithm}"
+    trailer = "\r\n".join(["0", *trailers, "", ""]).encode("ascii")
+    # Split the AWS terminal chunk across outer HTTP chunks in the layered profile.
+    frames = [*(http_chunk(chunk) for chunk in chunks), trailer[:2], trailer[2:]]
+    if trailing_bytes:
+        frames.append(trailing_bytes)
     request = AWSRequest(method="PUT", url=endpoint + path, headers={
         "Host": address.netloc,
         "Connection": "close",
         "Content-Encoding": "aws-chunked",
-        "Transfer-Encoding": "chunked",
-        "X-Amz-Decoded-Content-Length": str(len(body)),
-        "X-Amz-Trailer": "x-amz-checksum-crc32",
+        "X-Amz-Decoded-Content-Length": str(decoded_length),
+        "X-Amz-Trailer": trailer_name,
     })
+    if layered:
+        request.headers["Transfer-Encoding"] = "chunked"
+    else:
+        request.headers["Content-Length"] = str(sum(map(len, frames)))
     request.context["checksum"] = {"request_algorithm": {"in": "trailer"}}
     S3SigV4Auth(credentials, "s3", REGION).add_auth(request)
     headers = "\r\n".join([f"PUT {path} HTTP/1.1",
@@ -157,19 +169,77 @@ def check_streaming_rejection(endpoint, credentials, obj, ca):
     with socket.create_connection(("127.0.0.1", address.port), timeout=3) as raw:
         with context.wrap_socket(raw, server_hostname=address.hostname) as conn:
             conn.sendall(headers)
-            # Let the server start its early response, then write the body and
-            # trailer as separate TLS records before reading the HTTP status.
-            readable, _, _ = select.select([conn], [], [], 3)
-            assert readable, "streaming rejection did not arrive before the body"
-            conn.sendall(http_chunk(http_chunk(body)))
-            # Give a reset from sending the first body record time to arrive.
-            time.sleep(0.025)
-            trailer = b"0\r\nx-amz-checksum-crc32:" + checksum + b"\r\n\r\n"
-            conn.sendall(http_chunk(trailer) + b"0\r\n\r\n")
+            if early_response:
+                # The server must reject this profile before reading body records.
+                readable, _, _ = select.select([conn], [], [], 3)
+                assert readable, "streaming rejection did not arrive before the body"
+            for index, frame in enumerate(frames):
+                conn.sendall(http_chunk(frame) if layered else frame)
+                if early_response and index == 0:
+                    # Give a reset from sending the first body record time to arrive.
+                    time.sleep(0.025)
+            if truncate_outer:
+                # Preserve the TLS reader while sending EOF before the outer terminator.
+                socket.socket.shutdown(conn, socket.SHUT_WR)
+            elif layered:
+                conn.sendall(b"0\r\n\r\n")
             with HTTPResponse(conn) as response:
-                response.begin()
-                assert response.status == 501, response.status
-                assert ElementTree.fromstring(response.read(4096)).findtext("Code") == "NotImplemented"
+                try:
+                    response.begin()
+                except (RemoteDisconnected, ConnectionResetError, ssl.SSLEOFError):
+                    if truncate_outer:
+                        return None, None
+                    raise
+                content = response.read(4096)
+                if response.status == 200:
+                    return response.status, response.getheader(trailer_name)
+                return response.status, ElementTree.fromstring(content).findtext("Code")
+
+
+def check_streaming_trailers(endpoint, credentials, sdk, obj, ca):
+    def put(chunks, trailers, **options):
+        return trailer_put(endpoint, credentials, obj, ca, chunks, trailers, **options)
+
+    def checksum(payload):
+        digest = base64.b64encode(crc32(payload).to_bytes(4, "big")).decode("ascii")
+        return digest, f"x-amz-checksum-crc32:{digest}"
+
+    multi_chunk = (b"a" * 8192, b"final chunk")
+    for chunks, layered in (((), True), (multi_chunk, False), (multi_chunk, True)):
+        payload = b"".join(chunks)
+        digest, trailer = checksum(payload)
+        result = put(chunks, [trailer], layered=layered)
+        assert result == (200, digest), result
+        generation, downloaded = read(sdk, obj)
+        assert downloaded == payload
+        assert "ContentEncoding" not in generation, generation.get("ContentEncoding")
+
+    replacement = b"changed"
+    _, trailer = checksum(replacement)
+    _, wrong_crc = checksum(b"")
+    for label, trailers, options in (
+        ("wrong CRC", [wrong_crc], {}),
+        ("shorter declared length", [trailer], {"decoded_length": len(replacement) - 1}),
+        ("longer declared length", [trailer], {"decoded_length": len(replacement) + 1}),
+        ("missing trailer", [], {}),
+        ("extra trailer", [trailer, "x-amz-meta-extra:unexpected"], {}),
+        ("bytes after AWS terminator", [trailer], {"trailing_bytes": b"unexpected"}),
+        ("truncated outer HTTP body", [trailer], {"truncate_outer": True}),
+    ):
+        status, code = put((replacement,), trailers, **options)
+        if status is not None:
+            assert 400 <= status < 500, (label, status, code)
+        if label == "wrong CRC":
+            assert code == "BadDigest", (status, code)
+        current, downloaded = read(sdk, obj)
+        assert current["ETag"] == generation["ETag"] and downloaded == payload, label
+
+    digest = base64.b64encode(sha256(replacement).digest()).decode("ascii")
+    result = put((replacement,), [f"x-amz-checksum-sha256:{digest}"],
+                 algorithm="sha256", early_response=True)
+    assert result == (501, "NotImplemented"), result
+    current, downloaded = read(sdk, obj)
+    assert current["ETag"] == generation["ETag"] and downloaded == payload
 
 
 def check_idle_connections(port, ca):
@@ -326,7 +396,7 @@ def exercise(binary, aws, openssl, directory):
             "Content-Length": "0", "x-amz-checksum-sha256": base64.b64encode(bytes(32)).decode("ascii"),
         }, ca=ca)
         assert (status, code) == (501, "NotImplemented")
-        check_streaming_rejection(endpoint, credentials, obj, ca)
+        check_streaming_trailers(endpoint, credentials, sdk, {**obj, "Key": "streaming"}, ca)
         status, code = unsigned_put(endpoint, credentials, obj, {
             "Content-Length": str(16 * 1024 * 1024 + 1),
         }, ca=ca)

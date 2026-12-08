@@ -3,6 +3,7 @@ mod gateway;
 mod metrics;
 mod request_id;
 mod tls;
+mod trailer;
 
 use std::convert::Infallible;
 use std::env;
@@ -282,7 +283,10 @@ async fn serve_http(
         && early_rejection.load(Ordering::Relaxed)
 }
 
-fn check_transport(request: &Request<Incoming>, native_tls: bool) -> S3Result<()> {
+fn check_transport(
+    request: &Request<Incoming>,
+    native_tls: bool,
+) -> S3Result<Option<trailer::TrailerUpload>> {
     let authorization = request.headers().get_all(AUTHORIZATION);
     let mut values = authorization.iter();
     if !values
@@ -292,12 +296,23 @@ fn check_transport(request: &Request<Incoming>, native_tls: bool) -> S3Result<()
     {
         return Err(S3ErrorCode::AccessDenied.into());
     }
-    // Omit form authentication and transfer codings before s3s can read either.
+    // Omit form authentication before s3s can read its body.
     if !matches!(
         *request.method(),
         Method::PUT | Method::GET | Method::HEAD | Method::DELETE
-    ) || request.headers().contains_key(TRANSFER_ENCODING)
-    {
+    ) {
+        return Err(S3ErrorCode::NotImplemented.into());
+    }
+    let mut digests = request.headers().get_all(&X_AMZ_CONTENT_SHA256).iter();
+    let digest = digests
+        .next()
+        .filter(|_| digests.next().is_none())
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| s3_error!(InvalidRequest, "Missing or invalid x-amz-content-sha256"))?;
+    if native_tls && request.method() == Method::PUT && digest == trailer::MARKER {
+        return trailer::TrailerUpload::check(request).map(Some);
+    }
+    if request.headers().contains_key(TRANSFER_ENCODING) {
         return Err(S3ErrorCode::NotImplemented.into());
     }
     if request
@@ -308,14 +323,9 @@ fn check_transport(request: &Request<Incoming>, native_tls: bool) -> S3Result<()
     {
         return Err(S3ErrorCode::EntityTooLarge.into());
     }
-    let digest = request
-        .headers()
-        .get(&X_AMZ_CONTENT_SHA256)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| s3_error!(InvalidRequest, "Missing or invalid x-amz-content-sha256"))?;
     // The marker is part of the canonical request that s3s authenticates.
     if native_tls && digest == "UNSIGNED-PAYLOAD" {
-        return Ok(());
+        return Ok(None);
     }
     if digest.starts_with("STREAMING-") || digest == "UNSIGNED-PAYLOAD" {
         return Err(s3_error!(
@@ -333,13 +343,13 @@ fn check_transport(request: &Request<Incoming>, native_tls: bool) -> S3Result<()
             "Invalid x-amz-content-sha256 digest"
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn handle(
     service: S3Service,
     request: Request<Incoming>,
-    transport: S3Result<()>,
+    transport: S3Result<Option<trailer::TrailerUpload>>,
     metrics: Option<&metrics::Metrics>,
     request_ids: &request_id::RequestIds,
 ) -> Result<HttpResponse, Infallible> {
@@ -347,8 +357,15 @@ async fn handle(
     let observation = metrics.map(|metrics| metrics.start(request.method()));
     let head = request.method() == Method::HEAD;
     let result = match transport {
-        Ok(()) => service
-            .call(request.map(Body::from))
+        Ok(upload) => service
+            .call(match upload {
+                Some(upload) => {
+                    let mut request = request.map(|body| upload.wrap(body));
+                    request.extensions_mut().insert(upload);
+                    request
+                }
+                None => request.map(Body::from),
+            })
             .await
             .map_err(|error| {
                 error
