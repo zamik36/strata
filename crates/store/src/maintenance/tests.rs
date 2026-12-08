@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
 use crate::{
-    Store,
+    ObjectChecksum, Store,
     tests::{LEGACY_PAYLOAD, write_legacy_store},
 };
 
@@ -30,6 +30,41 @@ fn snapshot_with_object(root: &Path) -> PathBuf {
     let snapshot = root.join("snapshot");
     export(&source, &snapshot).unwrap();
     snapshot
+}
+
+#[test]
+fn snapshot_round_trip_preserves_verified_crcs() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let store = std::sync::Arc::new(Store::open(&source).unwrap());
+    store.create_bucket("b").unwrap();
+    let checksums = [
+        (
+            "crc32",
+            ObjectChecksum::Crc32(0xcbf4_3926_u32.to_be_bytes()),
+        ),
+        (
+            "crc64nvme",
+            ObjectChecksum::Crc64Nvme(0xae8b_1486_0a79_9888_u64.to_be_bytes()),
+        ),
+    ];
+    for (key, checksum) in checksums {
+        store
+            .begin_put("b", key, None)
+            .unwrap()
+            .finish_with_checksum(b"123456789".as_slice(), None, None, Some(checksum))
+            .unwrap();
+    }
+    drop(store);
+
+    let snapshot = dir.path().join("snapshot");
+    export(&source, &snapshot).unwrap();
+    let restored = dir.path().join("restored");
+    restore(&snapshot, &restored).unwrap();
+    let store = Store::open(&restored).unwrap();
+    for (key, checksum) in checksums {
+        assert_eq!(store.get("b", key).unwrap().checksum(), Some(checksum));
+    }
 }
 
 fn generation(root: &Path) -> PathBuf {
@@ -104,6 +139,7 @@ fn historical_snapshots_keep_the_time_visible_in_the_snapshot() {
     for (version, magic) in [
         (LEGACY_SCHEMA_VERSION, LEGACY_MAGIC),
         (CONTENT_ENCODING_SCHEMA_VERSION, CONTENT_ENCODING_MAGIC),
+        (LAST_MODIFIED_SCHEMA_VERSION, LAST_MODIFIED_MAGIC),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
@@ -120,7 +156,7 @@ fn historical_snapshots_keep_the_time_visible_in_the_snapshot() {
         let observed_with_fraction = observed + Duration::from_millis(750);
         change_generation_mtime(&snapshot_file, observed_with_fraction);
 
-        // Historical exports recorded only the length and digest of each file.
+        // All manifest versions use the same file records after the header.
         let mut manifest = magic.to_vec();
         let append_digest = |data: &[u8], manifest: &mut Vec<u8>| {
             FileDigest {
@@ -143,11 +179,17 @@ fn historical_snapshots_keep_the_time_visible_in_the_snapshot() {
         change_generation_mtime(&generation(&restored), observed + Duration::from_secs(100));
         let store = Store::open(&restored).unwrap();
         let mut reader = store.get("b", "k").unwrap();
-        assert_eq!(reader.last_modified(), observed);
+        let expected = if version >= LAST_MODIFIED_SCHEMA_VERSION {
+            UNIX_EPOCH + Duration::from_secs(1_234_567_890)
+        } else {
+            observed
+        };
+        assert_eq!(reader.last_modified(), expected);
         assert_eq!(
             reader.content_encoding(),
-            (version == CONTENT_ENCODING_SCHEMA_VERSION).then_some("identity")
+            (version >= CONTENT_ENCODING_SCHEMA_VERSION).then_some("identity")
         );
+        assert_eq!(reader.checksum(), None);
         let mut plaintext = Vec::new();
         reader
             .copy_range(0..reader.meta.len, &mut plaintext)
@@ -542,7 +584,7 @@ fn restore_checks_generation_index_and_later_frame_even_with_matching_hash() {
 fn catalog_validation_applies_to_export_and_restore() {
     for (sql, expected) in [
         (
-            "PRAGMA user_version = 4",
+            "PRAGMA user_version = 5",
             "unsupported store catalog format",
         ),
         (
@@ -560,6 +602,14 @@ fn catalog_validation_applies_to_export_and_restore() {
         (
             "UPDATE objects SET etag = zeroblob(16)",
             "generation ETag differs from catalog",
+        ),
+        (
+            "UPDATE objects SET checksum = zeroblob(4)",
+            "generation CRC differs from catalog",
+        ),
+        (
+            "PRAGMA ignore_check_constraints = ON; UPDATE objects SET checksum = zeroblob(3)",
+            "invalid CRC length 3",
         ),
         (
             "UPDATE objects SET content_type = CAST(x'ff' AS TEXT)",

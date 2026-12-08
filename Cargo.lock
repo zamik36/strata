@@ -1396,6 +1396,7 @@ name = "strata-store"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crc-fast",
  "fs4",
  "md5",
  "rusqlite",

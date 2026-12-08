@@ -1,4 +1,4 @@
-"""Probe small PutObject requests against temporary local HTTP and HTTPS Strata servers.
+"""Probe CRC uploads and reads against temporary local HTTP and HTTPS Strata servers.
 
 Requires boto3==1.36.0, botocore==1.36.0, AWS CLI 2.23.0, and OpenSSL.
 Example: python tools/s3_checksum_probe.py target/debug/strata-server --aws-cli aws
@@ -21,7 +21,7 @@ import botocore
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from s3_smoke import expect_error, read, running_server
+from s3_smoke import check_checksum_headers, check_checksum_read, expect_error, read, running_server
 from s3_tls_smoke import REGION, make_certificates
 
 
@@ -139,14 +139,43 @@ def check_put(client, scheme, mode, headers, status, response):
         raise RuntimeError(f"{client} {scheme} {mode} expected request profile {expected}")
 
 
+def check_cli_reads(aws, endpoint, key, download, env):
+    algorithm, digest = DEFAULT_CLIENT_CHECKSUMS["aws-cli"]
+    cli = [aws, "--no-cli-pager", "--output", "json", "--endpoint-url", endpoint, "s3api"]
+    target = ["--bucket", BUCKET, "--key", key]
+    enabled = ["--checksum-mode", "ENABLED"]
+    response_when_required = {**env, "AWS_RESPONSE_CHECKSUM_VALIDATION": "when_required"}
+    operations = (
+        ("get-object", [], env, PAYLOAD, digest),
+        ("get-object", enabled, env, PAYLOAD, digest),
+        ("head-object", enabled, env, None, digest),
+        ("get-object", [], response_when_required, PAYLOAD, None),
+        ("head-object", [], env, None, None),
+        ("get-object", [*enabled, "--range", "bytes=0-0"], env, PAYLOAD[:1], None),
+    )
+    for operation, options, client_env, expected_body, expected_digest in operations:
+        output = [str(download)] if expected_body is not None else []
+        if output:
+            download.unlink(missing_ok=True)
+        result = subprocess.run(cli + [operation, *target, *options, *output],
+                                env=client_env, capture_output=True, timeout=30)
+        if result.returncode:
+            raise RuntimeError(f"aws-cli {endpoint} {operation} {options} exited {result.returncode}")
+        response = json.loads(result.stdout)
+        checksums = {field: value for field, value in response.items() if field.startswith("Checksum")}
+        expected = ({f"Checksum{algorithm}": expected_digest, "ChecksumType": "FULL_OBJECT"}
+                    if expected_digest is not None else {})
+        if checksums != expected:
+            raise RuntimeError(f"aws-cli {endpoint} {operation} {options} returned {checksums}, expected {expected}")
+        if output and download.read_bytes() != expected_body:
+            raise RuntimeError(f"aws-cli {endpoint} {operation} {options} returned unexpected bytes")
+
+
 def check_header_crc(sdk):
     # CRC-32/ISO-HDLC and CRC-64/NVME catalogue check values, in network byte order.
-    vectors = (
-        ("CRC32", b"", "AAAAAA=="),
-        ("CRC32", b"123456789", "y/Q5Jg=="),
-        ("CRC64NVME", b"", "AAAAAAAAAAA="),
-        ("CRC64NVME", b"123456789", "rosUhgp5mIg="),
-    )
+    vectors = [("CRC32", b"", "AAAAAA=="), ("CRC64NVME", b"", "AAAAAAAAAAA=")]
+    vectors.extend((algorithm, PAYLOAD, digest)
+                   for algorithm, digest in DEFAULT_CLIENT_CHECKSUMS.values())
     for algorithm, payload, digest in vectors:
         field = f"Checksum{algorithm}"
         options = {"ChecksumAlgorithm": algorithm} if payload else {}
@@ -154,6 +183,8 @@ def check_header_crc(sdk):
                                 **{field: digest}, **options)
         if result.get(field) != digest:
             raise RuntimeError(f"{algorithm} PUT response missing the verified digest")
+        check_checksum_read(sdk, {"Bucket": BUCKET, "Key": algorithm}, payload,
+                            {f"x-amz-checksum-{algorithm.lower()}": digest})
     # The noncanonical checksum decodes to the right CRC but must fail before bucket lookup.
     expect_error(
         lambda: sdk.put_object(Bucket="missing-checksum-probe", Key="CRC32",
@@ -168,7 +199,7 @@ def check_header_crc(sdk):
         ({"ChecksumCRC32": "y/Q5Jg==", "ChecksumAlgorithm": "CRC64NVME"}, "InvalidRequest"),
         ({"ChecksumSHA256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}, "NotImplemented"),
     ):
-        for key in ("CRC32", "CRC64NVME"):
+        for key, digest in DEFAULT_CLIENT_CHECKSUMS.values():
             try:
                 sdk.put_object(Bucket=BUCKET, Key=key, Body=b"replacement", **options)
             except ClientError as error:
@@ -176,9 +207,11 @@ def check_header_crc(sdk):
                     raise
             else:
                 raise RuntimeError(f"Expected {code} for {tuple(options)}")
-            with closing(sdk.get_object(Bucket=BUCKET, Key=key)["Body"]) as previous:
-                if previous.read() != b"123456789":
-                    raise RuntimeError(f"Failed PUT replaced {key}")
+            obj = {"Bucket": BUCKET, "Key": key}
+            response, data = read(sdk, obj, ChecksumMode="ENABLED")
+            if data != PAYLOAD:
+                raise RuntimeError(f"Failed PUT replaced {key}")
+            check_checksum_headers(response, {f"x-amz-checksum-{key.lower()}": digest})
 
 
 def probe(binary, aws, openssl, directory):
@@ -258,13 +291,22 @@ def probe(binary, aws, openssl, directory):
                     check_put("boto3", scheme, mode, headers, status, response)
                     result = cli_put(aws, endpoint, cli_key, upload, cli_env, f"aws-cli {scheme} {mode}")
                     check_put("aws-cli", scheme, mode, *result)
-                    # Default response validation asks S3 for x-amz-checksum-mode on GET.
-                    reader = sdk if mode == "when_required" else client(
-                        config.merge(Config(response_checksum_validation="when_required"))
-                    )
-                    for key in (sdk_key, cli_key):
-                        if read(reader, {"Bucket": BUCKET, "Key": key})[1] != PAYLOAD:
-                            raise RuntimeError(f"{key} {scheme} {mode} GET differs from uploaded payload")
+                    for name, key in (("boto3", sdk_key), ("aws-cli", cli_key)):
+                        obj = {"Bucket": BUCKET, "Key": key}
+                        if mode == "when_required":
+                            check_checksum_read(sdk, obj, PAYLOAD, {})
+                            continue
+                        algorithm, digest = DEFAULT_CLIENT_CHECKSUMS[name]
+                        expected = {f"x-amz-checksum-{algorithm.lower()}": digest}
+                        for params in ({}, {"ChecksumMode": "ENABLED"}):
+                            response, data = read(sdk, obj, **params)
+                            if data != PAYLOAD:
+                                raise RuntimeError(f"{key} {scheme} GET {params} differs from PUT")
+                            check_checksum_headers(response, expected)
+                        check_checksum_headers(sdk.head_object(**obj, ChecksumMode="ENABLED"), expected)
+                    if mode == "default":
+                        check_cli_reads(aws, endpoint, cli_key, directory / "download", cli_env)
+        print(f"{scheme} CRC GET, HEAD and Range checks passed", flush=True)
 
 
 if __name__ == "__main__":

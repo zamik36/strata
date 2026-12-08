@@ -17,7 +17,6 @@ cargo run --locked --release -p strata-server -- --data-dir ./strata-data --list
 Во втором терминале (PowerShell) запишите этот README и прочитайте первые 64 байта:
 
 ```powershell
-$env:AWS_RESPONSE_CHECKSUM_VALIDATION = 'when_required'
 $env:AWS_DEFAULT_REGION = 'us-east-1'
 $endpoint = 'http://127.0.0.1:3900'
 aws --endpoint-url $endpoint s3api create-bucket --bucket demo-bucket
@@ -26,7 +25,7 @@ aws --endpoint-url $endpoint s3 ls s3://demo-bucket/
 aws --endpoint-url $endpoint s3api get-object --bucket demo-bucket --key readme --range bytes=0-63 first64.bin
 ```
 
-Сервер принимает single-part PUT до 16 МиБ. В HTTPS-загрузке boto3 1.36.0 и AWS CLI 2.23.0 могут использовать свои обычные настройки checksum. Для команд чтения в этом примере сохраните `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required`. [Поддерживаемые операции и настройки](docs/S3.md)
+Для single-part PUT до 16 МиБ, GET и HEAD проверены штатные настройки checksum в boto3 1.36.0 и AWS CLI 2.23.0. Чтобы получить сохранённую сумму без скачивания объекта, выполните `aws --endpoint-url $endpoint s3api head-object --bucket demo-bucket --key readme --checksum-mode ENABLED`. [Поддерживаемые операции](docs/S3.md)
 
 ### Запуск с HTTPS
 
@@ -36,7 +35,7 @@ aws --endpoint-url $endpoint s3api get-object --bucket demo-bucket --key readme 
 cargo run --release --locked -p strata-server -- --data-dir ./strata-data --listen 127.0.0.1:3900 --tls-cert ./server-chain.pem --tls-key ./server-key.pem
 ```
 
-Для сертификата от собственного центра сертификации задайте путь к доверенному CA в терминале клиента. Используйте те же учётные данные, регион и настройки checksum, что в примере выше.
+Для сертификата от собственного центра сертификации задайте путь к доверенному CA в терминале клиента. Используйте те же учётные данные и регион, что в примере выше.
 
 ```powershell
 $env:AWS_CA_BUNDLE = (Resolve-Path ./ca.pem).Path
@@ -88,7 +87,9 @@ cargo run --locked --release -p strata-store --bin strata-admin -- export ./stra
 cargo run --locked --release -p strata-store --bin strata-admin -- restore ./strata-snapshot ./strata-restored
 ```
 
-**Обновление с v1 или v2.** Остановите старый сервер и выполните обе команды выше утилитой новой версии. Экспорт запишет снимок v3, используя даты файлов поколений в исходном каталоге. Если время файла поколения выходит за поддерживаемый диапазон 1601–9999 годов UTC, экспорт завершится ошибкой. Старый каталог останется пригоден для возврата к прежней версии. Запустите новый сервер с восстановленной копией. При запуске прямо на исходном каталоге сервер обновит его на месте. Записи, принятые после переключения, будут только в каталоге v3.
+**Обновление с v1–v3.** Остановите старый сервер и выполните обе команды выше утилитой новой версии. Экспорт создаст снимок v4. Для v1/v2 он возьмёт даты из файлов поколений. Если дата выходит за пределы 1601–9999 годов UTC, экспорт завершится ошибкой. Для v3 сохраняются даты из каталога. У объектов из прежних версий CRC отсутствует до новой записи с контрольной суммой.
+
+Запустите новый сервер с восстановленной копией. Старый сервер сможет открыть исходный каталог. Запуск нового сервера прямо на исходном каталоге обновит его на месте. После переключения новые записи доступны только в v4. При переходе v3 → v4 SQLite проверяет строки каталога под блокировкой записи. Длительность зависит от числа объектов.
 
 Для очистки остановленного хранилища команда `strata-admin gc ./strata-data` проверяет каталог и выводит число и размер кандидатов. Параметр `--apply` удаляет проверенные недостижимые поколения.
 

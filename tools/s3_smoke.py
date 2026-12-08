@@ -60,6 +60,7 @@ def expect_error(call, statuses, code=None):
             raise AssertionError(f"expected {statuses}, received {status}") from error
         if code is not None:
             assert error.response["Error"]["Code"] == code, error.response
+        return error.response
     else:
         raise AssertionError(f"expected an HTTP error in {statuses}")
 
@@ -68,6 +69,35 @@ def read(client, obj, **params):
     response = client.get_object(**obj, **params)
     with response["Body"] as body:
         return response, body.read()
+
+
+def check_checksum_headers(response, expected):
+    headers = response["ResponseMetadata"]["HTTPHeaders"]
+    checksums = {name: value for name, value in headers.items()
+                 if name.startswith("x-amz-checksum-")}
+    if expected:
+        expected = {**expected, "x-amz-checksum-type": "FULL_OBJECT"}
+    assert checksums == expected, checksums
+
+
+def check_checksum_read(sdk, obj, payload, expected):
+    mode = {"ChecksumMode": "ENABLED"}
+    for params, checksums in ((mode, expected), ({}, {})):
+        metadata = sdk.head_object(**obj, **params)
+        assert metadata["ContentLength"] == len(payload)
+        check_checksum_headers(metadata, checksums)
+        response, data = read(sdk, obj, **params)
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 200
+        assert data == payload
+        check_checksum_headers(response, checksums)
+    if len(payload) > 1:
+        response, data = read(sdk, obj, Range="bytes=0-0", **mode)
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 206
+        assert data == payload[:1]
+        check_checksum_headers(response, {})
+        metadata = sdk.head_object(**obj, Range="bytes=0-0", **mode)
+        assert metadata["ContentLength"] == 1
+        check_checksum_headers(metadata, {})
 
 
 def check_object(sdk, obj, payload, etag, encoding):
@@ -244,6 +274,10 @@ def exercise(binary, aws, admin, directory, profile):
     encoded_obj = {**bucket, "Key": "encoded"}
     encoded = gzip.compress(payload, mtime=0)
     encoded_etag = '"' + hashlib.md5(encoded, usedforsecurity=False).hexdigest() + '"'
+    checksum_obj = {**bucket, "Key": "checksum"}
+    checksum_payload = b"123456789"
+    checksum = "y/Q5Jg=="
+    checksum_headers = {"x-amz-checksum-crc32": checksum}
     with running_server(binary, root, port, env):
         sdk.create_bucket(Bucket=obj["Bucket"])
         sdk.head_bucket(Bucket=obj["Bucket"])
@@ -265,6 +299,18 @@ def exercise(binary, aws, admin, directory, profile):
                      {400, 412, 501})
         modified = check_object(sdk, obj, payload, etag, None)
         assert modified == metadata["LastModified"]
+        check_checksum_read(sdk, obj, payload, {})
+        assert sdk.put_object(**checksum_obj, Body=checksum_payload,
+                              ChecksumCRC32=checksum)["ChecksumCRC32"] == checksum
+        expect_error(lambda: sdk.put_object(**checksum_obj, Body=b"changed",
+                                           ChecksumCRC32=checksum), {400}, "BadDigest")
+        check_checksum_read(sdk, checksum_obj, checksum_payload, checksum_headers)
+        for operation in (sdk.get_object, sdk.head_object):
+            for conditions, status in (({"IfNoneMatch": "*"}, 304), ({"IfMatch": '"stale"'}, 412)):
+                response = expect_error(
+                    lambda: operation(**checksum_obj, ChecksumMode="ENABLED", **conditions), {status}
+                )
+                check_checksum_headers(response, {})
         assert sdk.put_object(**encoded_obj, Body=payload, ContentEncoding="identity")["ETag"] == etag
         check_object(sdk, encoded_obj, payload, etag, "identity")
         assert sdk.put_object(**encoded_obj, Body=encoded, ContentEncoding="gzip")["ETag"] == encoded_etag
@@ -317,9 +363,14 @@ def exercise(binary, aws, admin, directory, profile):
             assert check_object(
                 sdk, encoded_obj, encoded, encoded_etag, "gzip, identity"
             ) == encoded_modified
+            check_checksum_read(sdk, checksum_obj, checksum_payload, checksum_headers)
 
     with running_server(binary, root, port, env):
         assert check_object(sdk, obj, payload, etag, None) == modified
+        check_checksum_read(sdk, checksum_obj, checksum_payload, checksum_headers)
+        sdk.put_object(**checksum_obj, Body=b"checksum cleared")
+        check_checksum_read(sdk, checksum_obj, b"checksum cleared", {})
+        sdk.delete_object(**checksum_obj)
         assert check_object(
             sdk, encoded_obj, encoded, encoded_etag, "gzip, identity"
         ) == encoded_modified
@@ -355,7 +406,8 @@ def exercise(binary, aws, admin, directory, profile):
         expect_error(lambda: sdk.put_object(**obj, Body=b"stale"), {404}, "NoSuchBucket")
         sdk.create_bucket(**bucket)
         expect_error(lambda: sdk.head_object(**obj), {404})
-    print("S3 smoke passed: signed object operations, Range, Content-Encoding, LastModified, DeleteBucket, upload races and restarts")
+    print("S3 smoke passed: signed object operations, Range, CRC, Content-Encoding, "
+          "LastModified, DeleteBucket, upload races and restarts")
     if profile:
         from garage_baseline import BUCKET, corpus, describe, measure
 

@@ -507,13 +507,101 @@ pub(super) fn write_legacy_store(source: &Path, version: i32) -> PathBuf {
             params![b"b", b"k", id, len, etag.0, "text/plain"],
         )
         .unwrap();
-    if version == CONTENT_ENCODING_SCHEMA_VERSION {
+    if version >= CONTENT_ENCODING_SCHEMA_VERSION {
         catalog.execute(ADD_CONTENT_ENCODING, []).unwrap();
         catalog
             .execute("UPDATE objects SET content_encoding = 'identity'", [])
             .unwrap();
     }
+    if version >= LAST_MODIFIED_SCHEMA_VERSION {
+        catalog.execute(ADD_LAST_MODIFIED, []).unwrap();
+        catalog
+            .execute("UPDATE objects SET last_modified = 1234567890", [])
+            .unwrap();
+    }
     generation
+}
+
+#[test]
+fn v3_upgrade_preserves_publication_time_without_touching_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = write_legacy_store(dir.path(), LAST_MODIFIED_SCHEMA_VERSION);
+    let temporary_path = generation.with_extension("hidden");
+    fs::rename(&generation, &temporary_path).unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    fs::rename(&temporary_path, generation).unwrap();
+
+    let reader = store.get("b", "k").unwrap();
+    assert_eq!(
+        reader.last_modified(),
+        UNIX_EPOCH + Duration::from_secs(1_234_567_890)
+    );
+    assert_eq!(reader.content_encoding(), Some("identity"));
+    assert_eq!(reader.checksum(), None);
+}
+
+#[test]
+fn checksum_follows_conditional_publication_and_the_open_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    store.create_bucket("b").unwrap();
+    let input = b"123456789".as_slice();
+    let crc32 = ObjectChecksum::Crc32(0xcbf4_3926_u32.to_be_bytes());
+    let crc64 = ObjectChecksum::Crc64Nvme(0xae8b_1486_0a79_9888_u64.to_be_bytes());
+    let initial = store
+        .begin_put("b", "k", Some(PutCondition::IfAbsent))
+        .unwrap()
+        .finish_with_checksum(input, None, None, Some(crc32))
+        .unwrap();
+    let reader = store.get("b", "k").unwrap();
+    assert_eq!(reader.checksum(), Some(crc32));
+
+    assert!(matches!(
+        store
+            .begin_put("b", "k", Some(PutCondition::IfAbsent))
+            .unwrap()
+            .finish_with_checksum(input, None, None, Some(crc64)),
+        Err(Error::PreconditionFailed)
+    ));
+    assert_eq!(store.get("b", "k").unwrap().checksum(), Some(crc32));
+
+    store
+        .begin_put("b", "k", Some(PutCondition::IfMatch(&initial.etag)))
+        .unwrap()
+        .finish_with_checksum(input, None, None, Some(crc64))
+        .unwrap();
+    let replacement = store.get("b", "k").unwrap();
+    assert_eq!(replacement.checksum(), Some(crc64));
+    store.put("b", "k", input, None).unwrap();
+    assert_eq!(store.get("b", "k").unwrap().checksum(), None);
+    assert_eq!(reader.checksum(), Some(crc32));
+    assert_eq!(replacement.checksum(), Some(crc64));
+}
+
+#[test]
+fn malformed_catalog_checksum_is_rejected_on_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "k", b"body".as_slice(), None).unwrap();
+    {
+        let catalog = store.catalog().unwrap();
+        let corrupt = "UPDATE objects SET checksum = zeroblob(3)";
+        assert!(catalog.execute(corrupt, []).is_err());
+        catalog
+            .pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        catalog.execute(corrupt, []).unwrap();
+    }
+
+    assert!(matches!(
+        store.get("b", "k"),
+        Err(Error::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+            _,
+            Type::Blob,
+            _
+        )))
+    ));
 }
 
 #[test]

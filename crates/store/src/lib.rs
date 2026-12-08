@@ -7,11 +7,13 @@
 //! `generations/` directory. Do not remove or replace the lock file while
 //! accessing the store. Only one open store may hold the exclusive OS lock.
 //!
-//! Catalog versions 1 through 3 have SQLite application ID `0x53545241` and
+//! Catalog versions 1 through 4 have SQLite application ID `0x53545241` and
 //! matching user versions. `schema.sql` defines v1. V2 adds optional HTTP
 //! Content-Encoding metadata to each object. V3 adds `last_modified`, a
 //! non-null signed integer of whole seconds since the Unix epoch (UTC years
-//! 1601 through 9999). Bucket names and object keys are exact
+//! 1601 through 9999). V4 adds a nullable `checksum` BLOB containing a
+//! verified whole-object CRC in big-endian byte order (4 bytes for CRC32 or
+//! 8 bytes for CRC64NVME). Bucket names and object keys are exact
 //! UTF-8 bytes stored as BLOBs. Each object row refers to a 16-byte
 //! generation ID. The lowercase hex ID followed by `.gen` is the basename of
 //! a [strata-generation] file. The ETag column stores the raw 16-byte MD5 of
@@ -19,9 +21,10 @@
 //! rejects unknown catalog IDs or schema versions, and GET rejects unsupported
 //! generation headers or indexes.
 //!
-//! Opening v1 or v2 adds the missing columns, records the observable
-//! generation file mtimes rounded down to whole seconds, and sets the version
-//! in one SQLite transaction under the writer lock. Older binaries reject v3.
+//! Opening an older catalog adds the missing columns and sets the version in
+//! one SQLite transaction under the writer lock. Versions 1 and 2 use the
+//! observable generation file mtimes rounded down to whole seconds. Existing
+//! rows have no checksum after migration.
 //!
 //! PUT creates a fresh file exclusively, streams the generation, synchronizes
 //! the file and its directory, and commits the catalog reference in SQLite
@@ -66,12 +69,15 @@ use conditional::{DeleteWatches, PublicationCondition};
 const APPLICATION_ID: i32 = 0x5354_5241;
 const LEGACY_SCHEMA_VERSION: i32 = 1;
 const CONTENT_ENCODING_SCHEMA_VERSION: i32 = 2;
-const SCHEMA_VERSION: i32 = 3;
+const LAST_MODIFIED_SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 const ADD_CONTENT_ENCODING: &str = "ALTER TABLE objects ADD COLUMN content_encoding TEXT";
 // SQLite requires a default when adding a NOT NULL column to an existing table.
 // The migration fills every row and all PUTs set this column explicitly.
 const ADD_LAST_MODIFIED: &str = "ALTER TABLE objects ADD COLUMN last_modified INTEGER NOT NULL
     DEFAULT 0 CHECK (last_modified BETWEEN -11644473600 AND 253402300799)";
+const ADD_CHECKSUM: &str = "ALTER TABLE objects ADD COLUMN checksum BLOB
+    CHECK (checksum IS NULL OR (typeof(checksum) = 'blob' AND length(checksum) IN (4, 8)))";
 const LAST_MODIFIED_SECONDS: std::ops::RangeInclusive<i64> = -11_644_473_600..=253_402_300_799;
 const CATALOG_FILE: &str = "catalog.sqlite3";
 const LOCK_FILE: &str = "writer.lock";
@@ -186,11 +192,28 @@ pub struct ObjectMeta {
     pub content_type: Option<String>,
 }
 
+/// A verified full-object CRC supplied by the caller, in big-endian byte order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObjectChecksum {
+    Crc32([u8; 4]),
+    Crc64Nvme([u8; 8]),
+}
+
+impl ObjectChecksum {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Crc32(bytes) => bytes,
+            Self::Crc64Nvme(bytes) => bytes,
+        }
+    }
+}
+
 /// An open generation, independent of subsequent PUT or DELETE calls.
 pub struct ObjectReader {
     pub meta: ObjectMeta,
     last_modified: SystemTime,
     content_encoding: Option<String>,
+    checksum: Option<ObjectChecksum>,
     generation: Generation<File>,
 }
 
@@ -211,6 +234,11 @@ impl ObjectReader {
     /// Returns the optional HTTP content codings recorded with this generation.
     pub fn content_encoding(&self) -> Option<&str> {
         self.content_encoding.as_deref()
+    }
+
+    /// Returns the full-object CRC recorded with this generation, if present.
+    pub fn checksum(&self) -> Option<ObjectChecksum> {
+        self.checksum
     }
 
     /// Copies the given half-open plaintext byte range.
@@ -293,8 +321,26 @@ impl PutUpload {
         content_type: Option<&str>,
         content_encoding: Option<&str>,
     ) -> Result<ObjectMeta, Error> {
-        self.store
-            .put_inner(self.put, &self.key, input, content_type, content_encoding)
+        self.finish_with_checksum(input, content_type, content_encoding, None)
+    }
+
+    /// Publishes an object with optional Content-Encoding and full-object CRC.
+    /// The caller must verify the CRC against the exact input bytes.
+    pub fn finish_with_checksum(
+        self,
+        input: impl Read,
+        content_type: Option<&str>,
+        content_encoding: Option<&str>,
+        checksum: Option<ObjectChecksum>,
+    ) -> Result<ObjectMeta, Error> {
+        self.store.put_inner(
+            self.put,
+            &self.key,
+            input,
+            content_type,
+            content_encoding,
+            checksum,
+        )
     }
 }
 
@@ -383,7 +429,7 @@ impl Store {
         content_type: Option<&str>,
     ) -> Result<ObjectMeta, Error> {
         let put = self.register_put(bucket, key, None)?;
-        self.put_inner(put, key, input, content_type, None)
+        self.put_inner(put, key, input, content_type, None, None)
     }
 
     /// Streams a new generation and publishes it only if `condition` holds
@@ -399,7 +445,7 @@ impl Store {
         condition: PutCondition<'_>,
     ) -> Result<ObjectMeta, Error> {
         let put = self.register_put(bucket, key, Some(condition))?;
-        self.put_inner(put, key, input, content_type, None)
+        self.put_inner(put, key, input, content_type, None, None)
     }
 
     /// Starts observing committed deletes before receiving a create-only upload.
@@ -460,6 +506,7 @@ impl Store {
         input: impl Read,
         content_type: Option<&str>,
         content_encoding: Option<&str>,
+        checksum: Option<ObjectChecksum>,
     ) -> Result<ObjectMeta, Error> {
         if let Some(value) = content_encoding {
             validate_content_encoding(value.as_bytes())?;
@@ -486,11 +533,12 @@ impl Store {
         let publish = |catalog: &Connection| -> Result<(), Error> {
             let seconds = unix_seconds(SystemTime::now())?;
             catalog.execute(
-                "INSERT INTO objects (bucket, key, generation, len, etag, content_type, content_encoding, last_modified)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO objects (bucket, key, generation, len, etag, content_type, content_encoding, last_modified, checksum)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(bucket, key) DO UPDATE SET generation = excluded.generation,
                  len = excluded.len, etag = excluded.etag, content_type = excluded.content_type,
-                 content_encoding = excluded.content_encoding, last_modified = excluded.last_modified",
+                 content_encoding = excluded.content_encoding, last_modified = excluded.last_modified,
+                 checksum = excluded.checksum",
                 params![
                     bucket.as_bytes(),
                     key.as_bytes(),
@@ -499,7 +547,8 @@ impl Store {
                     etag.0,
                     content_type,
                     content_encoding,
-                    seconds
+                    seconds,
+                    checksum.as_ref().map(ObjectChecksum::as_bytes)
                 ],
             )?;
             Ok(())
@@ -535,11 +584,11 @@ impl Store {
 
     /// Opens the currently published generation.
     pub fn get(&self, bucket: &str, key: &str) -> Result<ObjectReader, Error> {
-        let (id, len, etag, content_type, content_encoding, last_modified) = {
+        let (id, len, etag, content_type, content_encoding, last_modified, checksum) = {
             let catalog = self.catalog()?;
             let object = catalog
                 .query_row(
-                    "SELECT generation, len, etag, content_type, content_encoding, last_modified FROM objects
+                    "SELECT generation, len, etag, content_type, content_encoding, last_modified, checksum FROM objects
                      WHERE bucket = ?1 AND key = ?2",
                     params![bucket.as_bytes(), key.as_bytes()],
                     |row| {
@@ -550,6 +599,7 @@ impl Store {
                             row.get::<_, Option<String>>(3)?,
                             catalog_content_encoding(row, 4)?.map(str::to_owned),
                             catalog_last_modified(row, 5)?,
+                            catalog_checksum(row, 6)?,
                         ))
                     },
                 )
@@ -608,6 +658,7 @@ impl Store {
             meta,
             last_modified,
             content_encoding,
+            checksum,
             generation,
         })
     }
@@ -689,6 +740,32 @@ fn catalog_content_encoding<'a>(
         value => Err(rusqlite::Error::InvalidColumnType(
             column,
             "content_encoding".to_owned(),
+            value.data_type(),
+        )),
+    }
+}
+
+fn catalog_checksum(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<ObjectChecksum>> {
+    match row.get_ref(column)? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Blob(bytes) => match bytes.len() {
+            4 => Ok(Some(ObjectChecksum::Crc32(row.get(column)?))),
+            8 => Ok(Some(ObjectChecksum::Crc64Nvme(row.get(column)?))),
+            len => Err(rusqlite::Error::FromSqlConversionFailure(
+                column,
+                Type::Blob,
+                Box::new(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid CRC length {len}"),
+                )),
+            )),
+        },
+        value => Err(rusqlite::Error::InvalidColumnType(
+            column,
+            "checksum".to_owned(),
             value.data_type(),
         )),
     }
@@ -830,10 +907,13 @@ fn upgrade_catalog(
     if version < CONTENT_ENCODING_SCHEMA_VERSION {
         transaction.execute(ADD_CONTENT_ENCODING, [])?;
     }
-    transaction.execute(ADD_LAST_MODIFIED, [])?;
-    if let Some(generations) = generations {
-        backfill_last_modified(transaction, generations)?;
+    if version < LAST_MODIFIED_SCHEMA_VERSION {
+        transaction.execute(ADD_LAST_MODIFIED, [])?;
+        if let Some(generations) = generations {
+            backfill_last_modified(transaction, generations)?;
+        }
     }
+    transaction.execute(ADD_CHECKSUM, [])?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }

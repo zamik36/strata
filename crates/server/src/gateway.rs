@@ -20,14 +20,15 @@ use s3s::checksum::ChecksumHasher;
 use s3s::config::{S3Config, StaticConfigProvider};
 use s3s::crypto::{Checksum, Crc32, Crc64Nvme, Md5};
 use s3s::dto::{
-    Bucket, CommonPrefix, CreateBucketInput, CreateBucketOutput, DeleteBucketInput,
-    DeleteBucketOutput, DeleteObjectInput, DeleteObjectOutput, ETag, ETagCondition, EncodingType,
-    GetObjectInput, GetObjectOutput, HeadBucketInput, HeadBucketOutput, HeadObjectInput,
-    HeadObjectOutput, ListBucketsInput, ListBucketsOutput, ListObjectsV2Input, ListObjectsV2Output,
-    Object, ObjectStorageClass, Owner, PutObjectInput, PutObjectOutput, Range, StreamingBlob,
+    Bucket, ChecksumMode, ChecksumType, CommonPrefix, CreateBucketInput, CreateBucketOutput,
+    DeleteBucketInput, DeleteBucketOutput, DeleteObjectInput, DeleteObjectOutput, ETag,
+    ETagCondition, EncodingType, GetObjectInput, GetObjectOutput, HeadBucketInput,
+    HeadBucketOutput, HeadObjectInput, HeadObjectOutput, ListBucketsInput, ListBucketsOutput,
+    ListObjectsV2Input, ListObjectsV2Output, Object, ObjectStorageClass, Owner, PutObjectInput,
+    PutObjectOutput, Range, StreamingBlob,
 };
 use s3s::header::{
-    X_AMZ_CHECKSUM_CRC32, X_AMZ_CHECKSUM_CRC64NVME, X_AMZ_CONTENT_SHA256,
+    X_AMZ_CHECKSUM_CRC32, X_AMZ_CHECKSUM_CRC64NVME, X_AMZ_CHECKSUM_MODE, X_AMZ_CONTENT_SHA256,
     X_AMZ_SDK_CHECKSUM_ALGORITHM,
 };
 use s3s::path::check_bucket_name;
@@ -43,7 +44,8 @@ use strata_store::listing::{
     MAX_BUCKETS_PER_PAGE, MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
 };
 use strata_store::{
-    Error as StoreError, ObjectReader, PutCondition, Store, validate_content_encoding,
+    Error as StoreError, ObjectChecksum, ObjectReader, PutCondition, Store,
+    validate_content_encoding,
 };
 
 use crate::ConnectionSlot;
@@ -107,7 +109,9 @@ impl S3Access for LocalProfile {
                 "x-amz-checksum-crc64nvme",
                 "x-amz-sdk-checksum-algorithm",
             ],
-            "GetObject" | "HeadObject" => &["range", "if-match", "if-none-match"],
+            "GetObject" | "HeadObject" => {
+                &["range", "if-match", "if-none-match", "x-amz-checksum-mode"]
+            }
             "CreateBucket" | "HeadBucket" | "DeleteBucket" | "DeleteObject" | "ListBuckets"
             | "ListObjectsV2" => &[],
             _ => return Err(S3ErrorCode::NotImplemented.into()),
@@ -193,6 +197,15 @@ impl S3Access for LocalProfile {
             }
         } else {
             if matches!(operation, "GetObject" | "HeadObject") {
+                if headers
+                    .get(&X_AMZ_CHECKSUM_MODE)
+                    .is_some_and(|value| value != ChecksumMode::ENABLED)
+                {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "Expected x-amz-checksum-mode: ENABLED"
+                    ));
+                }
                 // s3s 0.17 parses the missing digits of a suffix as zero.
                 if headers.get(RANGE).is_some_and(|value| value == "bytes=-") {
                     return Err(s3_error!(
@@ -446,7 +459,15 @@ impl S3 for Gateway {
             ..Default::default()
         };
         let body = read_upload(stream, size, &mut hasher).await?;
-        let crc = hasher.finalize();
+        let checksum = hasher
+            .crc32
+            .map(|crc| ObjectChecksum::Crc32(crc.finalize()))
+            .or_else(|| {
+                hasher
+                    .crc64nvme
+                    .map(|crc| ObjectChecksum::Crc64Nvme(crc.finalize()))
+            });
+        let crc = encode_object_checksum(checksum);
         let crc_matches = match trailer {
             Some(upload) => {
                 let headers = request
@@ -491,13 +512,14 @@ impl S3 for Gateway {
                 ));
             }
             let meta = upload
-                .finish_with_content_encoding(
+                .finish_with_checksum(
                     body.as_slice(),
                     input.content_type.as_deref(),
                     input
                         .content_encoding
                         .as_deref()
                         .filter(|_| trailer.is_none()),
+                    checksum,
                 )
                 .map_err(store_error)?;
             Ok(S3Response::new(PutObjectOutput {
@@ -531,12 +553,20 @@ impl S3 for Gateway {
             .range
             .map(|_| format!("bytes {}-{}/{len}", range.start, range.end - 1));
         let content_length = Some((range.end - range.start) as i64);
+        let crc = read_object_checksum(
+            reader.checksum(),
+            input.checksum_mode.as_ref(),
+            content_range.is_some(),
+        );
         let e_tag = Some(ETag::Strong(reader.meta.etag.clone()));
         let content_type = reader.meta.content_type.clone();
         let content_encoding = reader.content_encoding().map(str::to_owned);
         let last_modified = Some(reader.last_modified().into());
         Ok(S3Response::new(GetObjectOutput {
             body: Some(download(reader, range, slot)),
+            checksum_crc32: crc.checksum_crc32,
+            checksum_crc64nvme: crc.checksum_crc64nvme,
+            checksum_type: crc.checksum_type,
             accept_ranges: Some("bytes".to_owned()),
             content_length,
             content_range,
@@ -554,11 +584,12 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         let (store, slot) = self.storage(&request)?;
         let input = request.input;
-        let (meta, content_encoding, last_modified) = blocking(slot, move || {
+        let (meta, content_encoding, last_modified, checksum) = blocking(slot, move || {
             let reader = store.get(&input.bucket, &input.key).map_err(store_error)?;
             let content_encoding = reader.content_encoding().map(str::to_owned);
             let last_modified = reader.last_modified();
-            Ok((reader.meta, content_encoding, last_modified))
+            let checksum = reader.checksum();
+            Ok((reader.meta, content_encoding, last_modified, checksum))
         })
         .await?;
         check_read_conditions(
@@ -567,7 +598,15 @@ impl S3 for Gateway {
             input.if_none_match.as_ref(),
         )?;
         let range = resolve_range(input.range.as_ref(), meta.len)?;
+        let crc = read_object_checksum(
+            checksum,
+            input.checksum_mode.as_ref(),
+            input.range.is_some(),
+        );
         Ok(S3Response::new(HeadObjectOutput {
+            checksum_crc32: crc.checksum_crc32,
+            checksum_crc64nvme: crc.checksum_crc64nvme,
+            checksum_type: crc.checksum_type,
             accept_ranges: Some("bytes".to_owned()),
             content_length: Some((range.end - range.start) as i64),
             content_type: meta.content_type,
@@ -590,6 +629,32 @@ impl S3 for Gateway {
         .await?;
         Ok(S3Response::new(DeleteObjectOutput::default()))
     }
+}
+
+fn read_object_checksum(
+    checksum: Option<ObjectChecksum>,
+    mode: Option<&ChecksumMode>,
+    ranged: bool,
+) -> s3s::dto::Checksum {
+    if !ranged && mode.is_some_and(|mode| mode.as_str() == ChecksumMode::ENABLED) {
+        return encode_object_checksum(checksum);
+    }
+    s3s::dto::Checksum::default()
+}
+
+fn encode_object_checksum(checksum: Option<ObjectChecksum>) -> s3s::dto::Checksum {
+    let mut encoded = s3s::dto::Checksum::default();
+    match checksum {
+        Some(ObjectChecksum::Crc32(bytes)) => {
+            encoded.checksum_crc32 = Some(STANDARD.encode_to_string(bytes));
+        }
+        Some(ObjectChecksum::Crc64Nvme(bytes)) => {
+            encoded.checksum_crc64nvme = Some(STANDARD.encode_to_string(bytes));
+        }
+        None => return encoded,
+    }
+    encoded.checksum_type = Some(ChecksumType::from_static(ChecksumType::FULL_OBJECT));
+    encoded
 }
 
 fn list_buckets_output(

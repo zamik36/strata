@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 blake3 = "1"
+crc-fast = "1.10"
 md5 = "0.8"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "fallible_uint"] }
 strata-generation = { path = "../generation" }

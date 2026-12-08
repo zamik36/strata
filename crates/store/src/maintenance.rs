@@ -1,4 +1,4 @@
-//! Offline snapshot export, restore and garbage collection for catalog v1–v3.
+//! Offline snapshot export, restore and garbage collection for catalog v1–v4.
 //!
 //! An input and the destination's parent are local, operator-controlled
 //! directories. Keep the snapshot unchanged during restore. Store writers
@@ -9,19 +9,21 @@
 //! A snapshot directory contains `catalog.sqlite3`, `generations/` and
 //! `manifest`. The catalog is the checkpointed SQLite database. Generation
 //! names and contents use the store's on-disk format. The binary manifest starts
-//! with the ASCII bytes `STS` and the catalog version byte (1, 2 or 3),
-//! followed by the catalog's
-//! encoded byte length (u64 little-endian) and 32-byte unkeyed BLAKE3 digest.
+//! with the ASCII bytes `STS` and the catalog version byte (1 through 4),
+//! followed by the catalog's encoded byte length (u64 little-endian) and
+//! 32-byte unkeyed BLAKE3 digest.
 //! Each reachable generation has one record, in ascending byte order of its
 //! 16-byte ID. A record is the ID followed by the encoded byte length and
 //! BLAKE3 digest, in the same format as the catalog entry. The catalog defines
 //! the number of records. The manifest contains no paths.
-//! Export writes v3, using the original generation mtimes to upgrade a private
-//! catalog copy when exporting an older store. Restore validates all supported
-//! versions and publishes a v3 catalog without modifying the snapshot. Old
+//! Export writes v4. When upgrading a private catalog copy it takes publication
+//! times from generation mtimes for v1/v2 and preserves catalog times for v3.
+//! Restore validates all supported
+//! versions and publishes a v4 catalog without modifying the snapshot. V1 and v2
 //! snapshots store no timestamp. Restore records the observable snapshot
 //! generation mtimes, which may date from the old copy rather than the upload.
-//! V3 timestamps are covered by the catalog digest and independent of file mtimes.
+//! V3 and v4 timestamps are covered by the catalog digest and independent of
+//! file mtimes. V4 also covers the generation's optional CRC with the catalog digest.
 //!
 //! # Publication
 //!
@@ -38,15 +40,17 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crc_fast::{CrcAlgorithm, Digest};
 use rusqlite::{Connection, OpenFlags, config::DbConfig};
 use strata_generation::Generation;
 use tempfile::TempDir;
 
 use crate::{
-    ADD_CONTENT_ENCODING, ADD_LAST_MODIFIED, APPLICATION_ID, CATALOG_FILE,
-    CONTENT_ENCODING_SCHEMA_VERSION, Error, GENERATIONS_DIR, GenerationId, LEGACY_SCHEMA_VERSION,
-    LOCK_FILE, SCHEMA_VERSION, catalog_content_encoding, catalog_last_modified,
-    generation_file_name, space::SpaceBudget, sync_dir,
+    ADD_CHECKSUM, ADD_CONTENT_ENCODING, ADD_LAST_MODIFIED, APPLICATION_ID, CATALOG_FILE,
+    CONTENT_ENCODING_SCHEMA_VERSION, Error, GENERATIONS_DIR, GenerationId,
+    LAST_MODIFIED_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, LOCK_FILE, ObjectChecksum, SCHEMA_VERSION,
+    catalog_checksum, catalog_content_encoding, catalog_last_modified, generation_file_name,
+    space::SpaceBudget, sync_dir,
 };
 
 mod gc;
@@ -55,7 +59,8 @@ pub use gc::{GcReport, gc};
 const MANIFEST: &str = "manifest";
 const LEGACY_MAGIC: [u8; 4] = *b"STS\x01";
 const CONTENT_ENCODING_MAGIC: [u8; 4] = *b"STS\x02";
-const MAGIC: [u8; 4] = *b"STS\x03";
+const LAST_MODIFIED_MAGIC: [u8; 4] = *b"STS\x03";
+const MAGIC: [u8; 4] = *b"STS\x04";
 const WAL: &str = "catalog.sqlite3-wal";
 const SHM: &str = "catalog.sqlite3-shm";
 const JOURNAL: &str = "catalog.sqlite3-journal";
@@ -153,6 +158,7 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
     let version = match read_array(&mut manifest)? {
         LEGACY_MAGIC => LEGACY_SCHEMA_VERSION,
         CONTENT_ENCODING_MAGIC => CONTENT_ENCODING_SCHEMA_VERSION,
+        LAST_MODIFIED_MAGIC => LAST_MODIFIED_SCHEMA_VERSION,
         MAGIC => SCHEMA_VERSION,
         _ => return Err(invalid_data("unsupported snapshot manifest format")),
     };
@@ -275,8 +281,11 @@ pub(super) fn check_catalog_schema(catalog: &Connection, version: i32) -> Result
     if version >= CONTENT_ENCODING_SCHEMA_VERSION {
         reference.execute(ADD_CONTENT_ENCODING, [])?;
     }
-    if version == SCHEMA_VERSION {
+    if version >= LAST_MODIFIED_SCHEMA_VERSION {
         reference.execute(ADD_LAST_MODIFIED, [])?;
+    }
+    if version == SCHEMA_VERSION {
+        reference.execute(ADD_CHECKSUM, [])?;
     }
     let mut expected = reference.prepare(SCHEMA)?;
     let mut actual = catalog.prepare(SCHEMA)?;
@@ -314,6 +323,7 @@ struct Object {
     id: GenerationId,
     len: u64,
     etag: [u8; 16],
+    checksum: Option<ObjectChecksum>,
 }
 
 impl Object {
@@ -451,18 +461,20 @@ fn visit_catalog_objects(
 
         let mut objects = catalog.prepare(match version {
             LEGACY_SCHEMA_VERSION =>
-                "SELECT key, content_type, generation, len, etag, NULL, NULL FROM objects ORDER BY generation",
+                "SELECT key, content_type, generation, len, etag, NULL, NULL, NULL FROM objects ORDER BY generation",
             CONTENT_ENCODING_SCHEMA_VERSION =>
-                "SELECT key, content_type, generation, len, etag, content_encoding, NULL FROM objects ORDER BY generation",
+                "SELECT key, content_type, generation, len, etag, content_encoding, NULL, NULL FROM objects ORDER BY generation",
+            LAST_MODIFIED_SCHEMA_VERSION =>
+                "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, NULL FROM objects ORDER BY generation",
             _ =>
-                "SELECT key, content_type, generation, len, etag, content_encoding, last_modified FROM objects ORDER BY generation",
+                "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, checksum FROM objects ORDER BY generation",
         })?;
         let mut objects = objects.query([])?;
         while let Some(row) = objects.next()? {
             check_utf8(row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?;
             catalog_text(row, 1)?;
             catalog_content_encoding(row, 5)?;
-            if version == SCHEMA_VERSION {
+            if version >= LAST_MODIFIED_SCHEMA_VERSION {
                 catalog_last_modified(row, 6)?;
             }
             let len = row.get::<_, i64>(3)?;
@@ -473,6 +485,7 @@ fn visit_catalog_objects(
                 id: row.get(2)?,
                 len: len as u64,
                 etag: row.get(4)?,
+                checksum: catalog_checksum(row, 7)?,
             })?;
             count += 1;
         }
@@ -513,12 +526,50 @@ fn verify_generation(object: &Object, input: &mut File) -> Result<(), Error> {
     if generation.len() != object.len {
         return Err(invalid_data("generation length differs from catalog"));
     }
-    let mut etag = md5::Context::new();
-    generation.copy_range(0..object.len, &mut etag)?;
-    if etag.finalize().0 != object.etag {
+    let crc = object.checksum.map(|checksum| match checksum {
+        ObjectChecksum::Crc32(bytes) => (
+            Digest::new(CrcAlgorithm::Crc32IsoHdlc),
+            u64::from(u32::from_be_bytes(bytes)),
+        ),
+        ObjectChecksum::Crc64Nvme(bytes) => (
+            Digest::new(CrcAlgorithm::Crc64Nvme),
+            u64::from_be_bytes(bytes),
+        ),
+    });
+    let mut digest = GenerationDigest {
+        etag: md5::Context::new(),
+        crc,
+    };
+    generation.copy_range(0..object.len, &mut digest)?;
+    if digest.etag.finalize().0 != object.etag {
         return Err(invalid_data("generation ETag differs from catalog"));
     }
+    if digest
+        .crc
+        .is_some_and(|(crc, expected)| crc.finalize() != expected)
+    {
+        return Err(invalid_data("generation CRC differs from catalog"));
+    }
     Ok(())
+}
+
+struct GenerationDigest {
+    etag: md5::Context,
+    crc: Option<(Digest, u64)>,
+}
+
+impl Write for GenerationDigest {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.etag.consume(data);
+        if let Some((crc, _)) = &mut self.crc {
+            crc.update(data);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
