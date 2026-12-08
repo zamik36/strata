@@ -4,13 +4,34 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio_rustls::rustls::server::ParsedCertificate;
 
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
+const REJECTION_DRAIN_LIMIT: u64 = 64 * 1024;
+const REJECTION_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+pub(super) async fn drain_after_rejection(socket: &mut TcpStream) {
+    // Hyper has already flushed the HTTP error and rustls has half-closed
+    // TCP. Dropping immediately with unread bytes can reset the connection
+    // before the peer reads the error (RFC 9112, section 9.6). Discard raw
+    // bytes because the HTTP connection has already ended.
+    let _ = timeout(
+        REJECTION_DRAIN_TIMEOUT,
+        tokio::io::copy(
+            &mut socket.take(REJECTION_DRAIN_LIMIT),
+            &mut tokio::io::sink(),
+        ),
+    )
+    .await;
+}
 
 pub(super) struct Files {
     pub cert: PathBuf,

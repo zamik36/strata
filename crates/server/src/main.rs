@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hyper::body::{Body as _, Incoming};
@@ -220,15 +221,25 @@ async fn serve(
         tokio::spawn(async move {
             let _ = timeout_at(deadline, async {
                 if let Some(acceptor) = tls {
-                    if let Ok(Ok(stream)) = timeout(HEADER_TIMEOUT, acceptor.accept(socket)).await {
-                        serve_http(stream, service, slot, true, metrics.as_deref(), request_ids)
-                            .await;
+                    if let Ok(Ok(mut stream)) =
+                        timeout(HEADER_TIMEOUT, acceptor.accept(socket)).await
+                        && serve_http(
+                            &mut stream,
+                            service,
+                            &slot,
+                            true,
+                            metrics.as_deref(),
+                            request_ids,
+                        )
+                        .await
+                    {
+                        tls::drain_after_rejection(stream.get_mut().0).await;
                     }
                 } else {
                     serve_http(
                         socket,
                         service,
-                        slot,
+                        &slot,
                         false,
                         metrics.as_deref(),
                         request_ids,
@@ -241,17 +252,23 @@ async fn serve(
     }
 }
 
+/// Returns whether a TLS transport rejection was sent with a request body pending.
 async fn serve_http(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     service: S3Service,
-    slot: ConnectionSlot,
+    slot: &ConnectionSlot,
     native_tls: bool,
     metrics: Option<&metrics::Metrics>,
     request_ids: request_id::RequestIds,
-) {
+) -> bool {
+    let early_rejection = AtomicBool::new(false);
     let handler = service_fn(|mut request: Request<Incoming>| {
         request.extensions_mut().insert(slot.clone());
-        handle(service.clone(), request, native_tls, metrics, &request_ids)
+        let transport = check_transport(&request, native_tls);
+        if native_tls && transport.is_err() && !request.body().is_end_stream() {
+            early_rejection.store(true, Ordering::Relaxed);
+        }
+        handle(service.clone(), request, transport, metrics, &request_ids)
     });
     let mut http = http1::Builder::new();
     http.keep_alive(false)
@@ -259,7 +276,10 @@ async fn serve_http(
         .max_headers(64)
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT);
-    let _ = http.serve_connection(TokioIo::new(stream), handler).await;
+    http.serve_connection(TokioIo::new(stream), handler)
+        .await
+        .is_ok()
+        && early_rejection.load(Ordering::Relaxed)
 }
 
 fn check_transport(request: &Request<Incoming>, native_tls: bool) -> S3Result<()> {
@@ -319,14 +339,14 @@ fn check_transport(request: &Request<Incoming>, native_tls: bool) -> S3Result<()
 async fn handle(
     service: S3Service,
     request: Request<Incoming>,
-    native_tls: bool,
+    transport: S3Result<()>,
     metrics: Option<&metrics::Metrics>,
     request_ids: &request_id::RequestIds,
 ) -> Result<HttpResponse, Infallible> {
     let id = request_ids.next();
     let observation = metrics.map(|metrics| metrics.start(request.method()));
     let head = request.method() == Method::HEAD;
-    let result = match check_transport(&request, native_tls) {
+    let result = match transport {
         Ok(()) => service
             .call(request.map(Body::from))
             .await

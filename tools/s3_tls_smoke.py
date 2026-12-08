@@ -3,17 +3,20 @@
 import argparse
 import base64
 from contextlib import ExitStack, closing
-from http.client import HTTPConnection, HTTPSConnection
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 import json
 import os
 from pathlib import Path
 import secrets
+import select
 import socket
 import ssl
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
+from zlib import crc32
 
 import boto3
 import botocore
@@ -125,6 +128,48 @@ def unsigned_put(endpoint, credentials, obj, headers, ca=None):
         connection.request("PUT", path, headers=dict(request.headers))
         with connection.getresponse() as response:
             return response.status, ElementTree.fromstring(response.read()).findtext("Code")
+
+
+def check_streaming_rejection(endpoint, credentials, obj, ca):
+    def http_chunk(data):
+        return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
+
+    address = urlsplit(endpoint)
+    path = f"/{obj['Bucket']}/{obj['Key']}"
+    body = b"changed"
+    checksum = base64.b64encode(crc32(body).to_bytes(4, "big"))
+    request = AWSRequest(method="PUT", url=endpoint + path, headers={
+        "Host": address.netloc,
+        "Connection": "close",
+        "Content-Encoding": "aws-chunked",
+        "Transfer-Encoding": "chunked",
+        "X-Amz-Decoded-Content-Length": str(len(body)),
+        "X-Amz-Trailer": "x-amz-checksum-crc32",
+    })
+    request.context["checksum"] = {"request_algorithm": {"in": "trailer"}}
+    S3SigV4Auth(credentials, "s3", REGION).add_auth(request)
+    headers = "\r\n".join([f"PUT {path} HTTP/1.1",
+                           *(f"{name}: {value}" for name, value in request.headers.items()),
+                           "", ""]).encode("ascii")
+    context = ssl.create_default_context(cafile=str(ca))
+    # TLS 1.2 keeps post-handshake TLS 1.3 tickets from waking select().
+    context.maximum_version = ssl.TLSVersion.TLSv1_2
+    with socket.create_connection(("127.0.0.1", address.port), timeout=3) as raw:
+        with context.wrap_socket(raw, server_hostname=address.hostname) as conn:
+            conn.sendall(headers)
+            # Let the server start its early response, then write the body and
+            # trailer as separate TLS records before reading the HTTP status.
+            readable, _, _ = select.select([conn], [], [], 3)
+            assert readable, "streaming rejection did not arrive before the body"
+            conn.sendall(http_chunk(http_chunk(body)))
+            # Give a reset from sending the first body record time to arrive.
+            time.sleep(0.025)
+            trailer = b"0\r\nx-amz-checksum-crc32:" + checksum + b"\r\n\r\n"
+            conn.sendall(http_chunk(trailer) + b"0\r\n\r\n")
+            with HTTPResponse(conn) as response:
+                response.begin()
+                assert response.status == 501, response.status
+                assert ElementTree.fromstring(response.read(4096)).findtext("Code") == "NotImplemented"
 
 
 def check_idle_connections(port, ca):
@@ -281,6 +326,7 @@ def exercise(binary, aws, openssl, directory):
             "Content-Length": "0", "x-amz-checksum-sha256": base64.b64encode(bytes(32)).decode("ascii"),
         }, ca=ca)
         assert (status, code) == (501, "NotImplemented")
+        check_streaming_rejection(endpoint, credentials, obj, ca)
         status, code = unsigned_put(endpoint, credentials, obj, {
             "Content-Length": str(16 * 1024 * 1024 + 1),
         }, ca=ca)

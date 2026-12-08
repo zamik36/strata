@@ -21,7 +21,7 @@ import botocore
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from s3_smoke import running_server
+from s3_smoke import expect_error, running_server
 from s3_tls_smoke import REGION, make_certificates
 
 
@@ -70,7 +70,7 @@ def describe(headers):
     }
 
 
-def cli_put(aws, endpoint, upload, env):
+def cli_put(aws, endpoint, upload, env, context):
     result = subprocess.run(
         [aws, "--debug", "--no-cli-pager", "--endpoint-url", endpoint, "s3api",
          "put-object", "--bucket", BUCKET, "--key", "cli", "--body", str(upload)],
@@ -78,11 +78,16 @@ def cli_put(aws, endpoint, upload, env):
     )
     # Keep debug output in memory and extract only allowlisted fields and HTTP status.
     trace = result.stderr.decode("utf-8", errors="replace")
-    prepared = [line for line in trace.splitlines()
+    lines = trace.splitlines()
+    prepared = [line for line in lines
                 if "Sending http request: <AWSPreparedRequest" in line]
     statuses = re.findall(r'"PUT /checksum-probe/cli HTTP/1\.[01]" (\d{3})\b', trace)
     if len(prepared) != 1 or len(statuses) != 1:
-        raise RuntimeError(f"expected one CLI request and response (exit {result.returncode})")
+        raise RuntimeError(
+            f"{context} expected one prepared request and one HTTP status "
+            f"(exit {result.returncode}, prepared requests {len(prepared)}, "
+            f"HTTP statuses {len(statuses)})"
+        )
     header_line = prepared[0].split("headers=", 1)[1]
     headers = {}
     for field in FIELDS:
@@ -91,8 +96,23 @@ def cli_put(aws, endpoint, upload, env):
             headers[field] = match[2]
     status = int(statuses[0])
     if (result.returncode == 0) != (status == 200):
-        raise RuntimeError(f"CLI exit {result.returncode} disagrees with PUT status {status}")
+        raise RuntimeError(f"{context} exit {result.returncode} disagrees with PUT status {status}")
+    if status == 501:
+        # Read the standalone CLI diagnostic. Debug lines and XML may quote it.
+        diagnostics = [line for line in lines if line.startswith("An error occurred (")]
+        if len(diagnostics) != 1 or not re.match(
+            r"An error occurred \(NotImplemented\) when calling the PutObject operation"
+            r"(?: \(reached max retries: \d+\))?:", diagnostics[0],
+        ):
+            raise RuntimeError(f"{context} HTTP 501 expected S3 NotImplemented")
     return {"prepared_headers": describe(headers), "status": status}
+
+
+def report(client, scheme, mode, result):
+    print(json.dumps({"client": client, "transport": scheme, "mode": mode, **result}), flush=True)
+    expected = 501 if scheme == "https" and mode == "default" else 200
+    if result["status"] != expected:
+        raise RuntimeError(f"{client} {scheme} {mode} expected HTTP {expected}")
 
 
 def check_header_crc(sdk):
@@ -110,6 +130,12 @@ def check_header_crc(sdk):
                                 **{field: digest}, **options)
         if result.get(field) != digest:
             raise RuntimeError(f"{algorithm} PUT response missing the verified digest")
+    # The noncanonical checksum decodes to the right CRC but must fail before bucket lookup.
+    expect_error(
+        lambda: sdk.put_object(Bucket="missing-checksum-probe", Key="CRC32",
+                               Body=b"123456789", ChecksumCRC32="y/Q5Jh=="),
+        {400}, "BadDigest",
+    )
     for options, code in (
         ({"ChecksumCRC32": "AAAAAA=="}, "BadDigest"),
         ({"ChecksumCRC64NVME": "AAAAAAAAAAA="}, "BadDigest"),
@@ -197,13 +223,12 @@ def probe(binary, aws, openssl, directory):
                     except ClientError as error:
                         response = error.response
                     status = response["ResponseMetadata"]["HTTPStatusCode"]
+                    if status == 501 and response.get("Error", {}).get("Code") != "NotImplemented":
+                        raise RuntimeError(f"boto3 {scheme} {mode} HTTP 501 expected S3 NotImplemented")
                     sdk_result, = observed
-                for client, result in (("boto3", {"prepared_headers": sdk_result, "status": status}),
-                                       ("aws-cli", cli_put(aws, endpoint, upload, cli_env))):
-                    print(json.dumps({"client": client, "transport": scheme, "mode": mode, **result}))
-                    expected = 501 if scheme == "https" and mode == "default" else 200
-                    if result["status"] != expected:
-                        raise RuntimeError(f"{client} {scheme} {mode} expected HTTP {expected}")
+                report("boto3", scheme, mode, {"prepared_headers": sdk_result, "status": status})
+                result = cli_put(aws, endpoint, upload, cli_env, f"aws-cli {scheme} {mode}")
+                report("aws-cli", scheme, mode, result)
 
 
 if __name__ == "__main__":
