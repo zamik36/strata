@@ -140,6 +140,7 @@ fn historical_snapshots_keep_the_time_visible_in_the_snapshot() {
         (LEGACY_SCHEMA_VERSION, LEGACY_MAGIC),
         (CONTENT_ENCODING_SCHEMA_VERSION, CONTENT_ENCODING_MAGIC),
         (LAST_MODIFIED_SCHEMA_VERSION, LAST_MODIFIED_MAGIC),
+        (CHECKSUM_SCHEMA_VERSION, CHECKSUM_MAGIC),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
@@ -584,7 +585,7 @@ fn restore_checks_generation_index_and_later_frame_even_with_matching_hash() {
 fn catalog_validation_applies_to_export_and_restore() {
     for (sql, expected) in [
         (
-            "PRAGMA user_version = 5",
+            "PRAGMA user_version = 6",
             "unsupported store catalog format",
         ),
         (
@@ -642,6 +643,31 @@ fn catalog_validation_applies_to_export_and_restore() {
         (
             "PRAGMA foreign_keys = OFF; UPDATE objects SET bucket = x'00'",
             "object with no bucket",
+        ),
+        (
+            "INSERT INTO multipart_uploads
+             SELECT zeroblob(16), name, x'ff', 'owner', 1, NULL, NULL FROM buckets",
+            "invalid UTF-8 in multipart catalog",
+        ),
+        (
+            "INSERT INTO multipart_uploads
+             SELECT zeroblob(16), name, x'016b', 'owner', 1, NULL, NULL FROM buckets",
+            "multipart key contains characters forbidden in XML 1.0",
+        ),
+        (
+            "INSERT INTO multipart_uploads
+             SELECT zeroblob(16), name, x'6b', 'owner', 1, char(13), NULL FROM buckets",
+            "invalid multipart Content-Type",
+        ),
+        (
+            "INSERT INTO multipart_uploads
+             SELECT zeroblob(16), name, x'6b', 'owner', 1, NULL, 'AWS-chunked' FROM buckets",
+            "Content-Encoding aws-chunked is unsupported",
+        ),
+        (
+            "INSERT INTO multipart_uploads
+             SELECT zeroblob(16), name, x'6b', 'owner', 9223372036854775807, NULL, NULL FROM buckets",
+            "invalid Last-Modified timestamp",
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();

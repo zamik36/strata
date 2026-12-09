@@ -476,6 +476,220 @@ fn catalog_identifiers_and_schema_are_checked_before_use() {
 
 pub(super) const LEGACY_PAYLOAD: &[u8] = b"existing object";
 
+#[test]
+fn multipart_sessions_survive_restart_and_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("store");
+    let snapshot = tmp.path().join("snapshot");
+    let restored = tmp.path().join("restored");
+    let store = Store::open(&source).unwrap();
+    store.create_bucket("bucket").unwrap();
+    let id = store
+        .create_multipart_upload(
+            "bucket",
+            "κόσμος",
+            "admin@example.com",
+            Some("text/plain"),
+            Some("gzip"),
+        )
+        .unwrap();
+    assert_eq!(id.len(), 32);
+    let sessions = store.list_multipart_uploads("bucket", None).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].upload_id, id);
+    assert!(matches!(
+        store.get("bucket", "κόσμος"),
+        Err(Error::NoSuchKey)
+    ));
+    assert_eq!(
+        fs::read_dir(source.join(GENERATIONS_DIR)).unwrap().count(),
+        0
+    );
+    drop(store);
+
+    let store = Store::open(&source).unwrap();
+    assert_eq!(
+        store.list_multipart_uploads("bucket", None).unwrap(),
+        sessions
+    );
+    assert!(matches!(
+        store.delete_bucket("bucket"),
+        Err(Error::BucketNotEmpty)
+    ));
+    drop(store);
+    assert_eq!(maintenance::gc(&source, true).unwrap().candidates, 0);
+    maintenance::export(&source, &snapshot).unwrap();
+    maintenance::restore(&snapshot, &restored).unwrap();
+    let store = Store::open(&restored).unwrap();
+    assert_eq!(
+        store.list_multipart_uploads("bucket", None).unwrap(),
+        sessions
+    );
+    let metadata: (String, String) = store
+        .catalog()
+        .unwrap()
+        .query_row(
+            "SELECT content_type, content_encoding FROM multipart_uploads",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(metadata, ("text/plain".into(), "gzip".into()));
+    store
+        .abort_multipart_upload("bucket", "κόσμος", &id, None)
+        .unwrap();
+    store.delete_bucket("bucket").unwrap();
+}
+
+#[test]
+fn multipart_scope_and_node_wide_limit_are_enforced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.create_bucket("a").unwrap();
+    store.create_bucket("b").unwrap();
+    let id = store
+        .create_multipart_upload("a", "key", "owner", None, None)
+        .unwrap();
+    let before_limit = MAX_MULTIPART_UPLOADS - 1;
+    for _ in 1..before_limit {
+        store
+            .create_multipart_upload("a", "key", "other", None, None)
+            .unwrap();
+    }
+    assert_eq!(
+        store.list_multipart_uploads("a", None).unwrap().len(),
+        before_limit
+    );
+    assert_eq!(
+        store.list_multipart_uploads("a", Some("owner")).unwrap()[0].upload_id,
+        id
+    );
+    assert!(
+        store
+            .list_multipart_uploads("b", Some("owner"))
+            .unwrap()
+            .is_empty()
+    );
+    for (bucket, key, upload_id, initiator) in [
+        ("b", "key", id.as_str(), None),
+        ("a", "other", id.as_str(), None),
+        ("a", "key", "invalid", None),
+        ("a", "key", id.as_str(), Some("other")),
+    ] {
+        assert!(matches!(
+            store.abort_multipart_upload(bucket, key, upload_id, initiator),
+            Err(Error::NoSuchUpload)
+        ));
+    }
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| store.create_multipart_upload("a", "key", "owner", None, None));
+        let b = scope.spawn(|| store.create_multipart_upload("b", "key", "other", None, None));
+        let results = [a.join().unwrap(), b.join().unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(Error::TooManyUploads)))
+                .count(),
+            1
+        );
+    });
+    store
+        .abort_multipart_upload("a", "key", &id, Some("owner"))
+        .unwrap();
+    assert!(matches!(
+        store.abort_multipart_upload("a", "key", &id, None),
+        Err(Error::NoSuchUpload)
+    ));
+    store
+        .create_multipart_upload("b", "key", "other", None, None)
+        .unwrap();
+}
+
+#[test]
+fn multipart_listing_orders_by_key_then_time_then_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.create_bucket("a").unwrap();
+    let input = [("z", 1, 3_u8), ("k", 2, 1), ("k", 1, 2), ("k", 2, 0)];
+    for (key, time, suffix) in input {
+        let mut id = [0_u8; 16];
+        id[15] = suffix;
+        store
+            .catalog()
+            .unwrap()
+            .execute(
+                "INSERT INTO multipart_uploads VALUES (?1, x'61', ?2, 'owner', ?3, NULL, NULL)",
+                params![id, key.as_bytes(), time],
+            )
+            .unwrap();
+    }
+    let uploads = store.list_multipart_uploads("a", None).unwrap();
+    let order: Vec<_> = uploads
+        .iter()
+        .map(|upload| (upload.key.as_str(), &upload.upload_id[31..]))
+        .collect();
+    assert_eq!(order, [("k", "2"), ("k", "0"), ("k", "1"), ("z", "3")]);
+}
+
+#[test]
+fn malformed_multipart_catalog_blocks_open_and_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.create_bucket("a").unwrap();
+    assert!(matches!(
+        store.create_multipart_upload("a", "key", "owner", None, Some("aws-chunked")),
+        Err(Error::AwsChunkedContentEncoding)
+    ));
+    assert!(
+        store
+            .create_multipart_upload("a", "", "owner", None, None)
+            .is_err()
+    );
+    for key in ["key\0", "key\u{1}", "key\u{fffe}", "key\u{ffff}"] {
+        assert!(matches!(
+            store.create_multipart_upload("a", key, "owner", None, None),
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+    assert!(
+        store
+            .create_multipart_upload("a", "key", "owner", Some("text/plain\r\n"), None)
+            .is_err()
+    );
+    store
+        .create_multipart_upload("a", "key", "owner", None, None)
+        .unwrap();
+    drop(store);
+    let catalog = Connection::open(tmp.path().join(CATALOG_FILE)).unwrap();
+    catalog.pragma_update(None, "foreign_keys", false).unwrap();
+    for (update, reset) in [
+        (
+            "UPDATE multipart_uploads SET key = x'ff'",
+            "UPDATE multipart_uploads SET key = x'6b6579'",
+        ),
+        (
+            "UPDATE multipart_uploads SET key = x'016b'",
+            "UPDATE multipart_uploads SET key = x'6b6579'",
+        ),
+        (
+            "UPDATE multipart_uploads SET bucket = x'62'",
+            "UPDATE multipart_uploads SET bucket = x'61'",
+        ),
+        (
+            "WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id < 32)
+          INSERT INTO multipart_uploads
+          SELECT randomblob(16), x'61', x'6b6579', 'other', 1, NULL, NULL FROM seq",
+            "DELETE FROM multipart_uploads WHERE initiator = 'other'",
+        ),
+    ] {
+        catalog.execute_batch(update).unwrap();
+        assert!(Store::open(tmp.path()).is_err(), "{update}");
+        assert!(maintenance::gc(tmp.path(), true).is_err(), "{update}");
+        catalog.execute_batch(reset).unwrap();
+    }
+}
+
 pub(super) fn write_legacy_store(source: &Path, version: i32) -> PathBuf {
     let generations = source.join(GENERATIONS_DIR);
     fs::create_dir_all(&generations).unwrap();
@@ -518,6 +732,9 @@ pub(super) fn write_legacy_store(source: &Path, version: i32) -> PathBuf {
         catalog
             .execute("UPDATE objects SET last_modified = 1234567890", [])
             .unwrap();
+    }
+    if version >= CHECKSUM_SCHEMA_VERSION {
+        catalog.execute(ADD_CHECKSUM, []).unwrap();
     }
     generation
 }

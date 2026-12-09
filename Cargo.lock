@@ -1398,6 +1398,7 @@ dependencies = [
  "blake3",
  "crc-fast",
  "fs4",
+ "getrandom 0.4.3",
  "md5",
  "rusqlite",
  "rustix",

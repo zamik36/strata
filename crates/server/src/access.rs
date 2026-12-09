@@ -198,7 +198,11 @@ impl BucketGrant {
         }
         match operation {
             "HeadBucket" | "ListObjectsV2" | "GetObject" | "HeadObject" => true,
-            "PutObject" | "DeleteObject" => matches!(self.access, Access::ReadWrite),
+            "PutObject"
+            | "DeleteObject"
+            | "CreateMultipartUpload"
+            | "AbortMultipartUpload"
+            | "ListMultipartUploads" => matches!(self.access, Access::ReadWrite),
             _ => false,
         }
     }

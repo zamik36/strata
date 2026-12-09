@@ -1,4 +1,4 @@
-//! Offline snapshot export, restore and garbage collection for catalog v1–v4.
+//! Offline snapshot export, restore and garbage collection for catalog v1–v5.
 //!
 //! An input and the destination's parent are local, operator-controlled
 //! directories. Keep the snapshot unchanged during restore. Store writers
@@ -9,21 +9,22 @@
 //! A snapshot directory contains `catalog.sqlite3`, `generations/` and
 //! `manifest`. The catalog is the checkpointed SQLite database. Generation
 //! names and contents use the store's on-disk format. The binary manifest starts
-//! with the ASCII bytes `STS` and the catalog version byte (1 through 4),
+//! with the ASCII bytes `STS` and the catalog version byte (1 through 5),
 //! followed by the catalog's encoded byte length (u64 little-endian) and
 //! 32-byte unkeyed BLAKE3 digest.
 //! Each reachable generation has one record, in ascending byte order of its
 //! 16-byte ID. A record is the ID followed by the encoded byte length and
 //! BLAKE3 digest, in the same format as the catalog entry. The catalog defines
 //! the number of records. The manifest contains no paths.
-//! Export writes v4. When upgrading a private catalog copy it takes publication
+//! Export writes v5. When upgrading a private catalog copy it takes publication
 //! times from generation mtimes for v1/v2 and preserves catalog times for v3.
 //! Restore validates all supported
-//! versions and publishes a v4 catalog without modifying the snapshot. V1 and v2
+//! versions and publishes a v5 catalog without modifying the snapshot. V1 and v2
 //! snapshots store no timestamp. Restore records the observable snapshot
 //! generation mtimes, which may date from the old copy rather than the upload.
-//! V3 and v4 timestamps are covered by the catalog digest and independent of
-//! file mtimes. V4 also covers the generation's optional CRC with the catalog digest.
+//! V3 and later timestamps are covered by the catalog digest and independent of
+//! file mtimes. V4 added optional generation CRCs to the catalog. V5 adds empty
+//! multipart sessions to the catalog without adding any generation records.
 //!
 //! # Publication
 //!
@@ -47,10 +48,10 @@ use tempfile::TempDir;
 
 use crate::{
     ADD_CHECKSUM, ADD_CONTENT_ENCODING, ADD_LAST_MODIFIED, APPLICATION_ID, CATALOG_FILE,
-    CONTENT_ENCODING_SCHEMA_VERSION, Error, GENERATIONS_DIR, GenerationId,
-    LAST_MODIFIED_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, LOCK_FILE, ObjectChecksum, SCHEMA_VERSION,
-    catalog_checksum, catalog_content_encoding, catalog_last_modified, generation_file_name,
-    space::SpaceBudget, sync_dir,
+    CHECKSUM_SCHEMA_VERSION, CONTENT_ENCODING_SCHEMA_VERSION, Error, GENERATIONS_DIR, GenerationId,
+    LAST_MODIFIED_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, LOCK_FILE, MULTIPART_SCHEMA_VERSION,
+    ObjectChecksum, SCHEMA_VERSION, catalog_checksum, catalog_content_encoding,
+    catalog_last_modified, generation_file_name, multipart, space::SpaceBudget, sync_dir,
 };
 
 mod gc;
@@ -60,7 +61,8 @@ const MANIFEST: &str = "manifest";
 const LEGACY_MAGIC: [u8; 4] = *b"STS\x01";
 const CONTENT_ENCODING_MAGIC: [u8; 4] = *b"STS\x02";
 const LAST_MODIFIED_MAGIC: [u8; 4] = *b"STS\x03";
-const MAGIC: [u8; 4] = *b"STS\x04";
+const CHECKSUM_MAGIC: [u8; 4] = *b"STS\x04";
+const MAGIC: [u8; 4] = *b"STS\x05";
 const WAL: &str = "catalog.sqlite3-wal";
 const SHM: &str = "catalog.sqlite3-shm";
 const JOURNAL: &str = "catalog.sqlite3-journal";
@@ -159,6 +161,7 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
         LEGACY_MAGIC => LEGACY_SCHEMA_VERSION,
         CONTENT_ENCODING_MAGIC => CONTENT_ENCODING_SCHEMA_VERSION,
         LAST_MODIFIED_MAGIC => LAST_MODIFIED_SCHEMA_VERSION,
+        CHECKSUM_MAGIC => CHECKSUM_SCHEMA_VERSION,
         MAGIC => SCHEMA_VERSION,
         _ => return Err(invalid_data("unsupported snapshot manifest format")),
     };
@@ -284,8 +287,11 @@ pub(super) fn check_catalog_schema(catalog: &Connection, version: i32) -> Result
     if version >= LAST_MODIFIED_SCHEMA_VERSION {
         reference.execute(ADD_LAST_MODIFIED, [])?;
     }
-    if version == SCHEMA_VERSION {
+    if version >= CHECKSUM_SCHEMA_VERSION {
         reference.execute(ADD_CHECKSUM, [])?;
+    }
+    if version >= MULTIPART_SCHEMA_VERSION {
+        reference.execute_batch(multipart::SCHEMA)?;
     }
     let mut expected = reference.prepare(SCHEMA)?;
     let mut actual = catalog.prepare(SCHEMA)?;
@@ -442,6 +448,9 @@ fn visit_catalog_objects(
         return Err(invalid_data(format!(
             "SQLite integrity check failed: {integrity}"
         )));
+    }
+    if version >= MULTIPART_SCHEMA_VERSION {
+        multipart::check_catalog_uploads(catalog)?;
     }
     if catalog
         .prepare("PRAGMA main.foreign_key_check")?

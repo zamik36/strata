@@ -7,13 +7,14 @@
 //! `generations/` directory. Do not remove or replace the lock file while
 //! accessing the store. Only one open store may hold the exclusive OS lock.
 //!
-//! Catalog versions 1 through 4 have SQLite application ID `0x53545241` and
+//! Catalog versions 1 through 5 have SQLite application ID `0x53545241` and
 //! matching user versions. `schema.sql` defines v1. V2 adds optional HTTP
 //! Content-Encoding metadata to each object. V3 adds `last_modified`, a
 //! non-null signed integer of whole seconds since the Unix epoch (UTC years
 //! 1601 through 9999). V4 adds a nullable `checksum` BLOB containing a
 //! verified whole-object CRC in big-endian byte order (4 bytes for CRC32 or
-//! 8 bytes for CRC64NVME). Bucket names and object keys are exact
+//! 8 bytes for CRC64NVME). V5 adds the `multipart_uploads` table for durable
+//! empty sessions. Bucket names and object keys are exact
 //! UTF-8 bytes stored as BLOBs. Each object row refers to a 16-byte
 //! generation ID. The lowercase hex ID followed by `.gen` is the basename of
 //! a [strata-generation] file. The ETag column stores the raw 16-byte MD5 of
@@ -21,10 +22,10 @@
 //! rejects unknown catalog IDs or schema versions, and GET rejects unsupported
 //! generation headers or indexes.
 //!
-//! Opening an older catalog adds the missing columns and sets the version in
+//! Opening an older catalog applies the schema changes and sets the version in
 //! one SQLite transaction under the writer lock. Versions 1 and 2 use the
-//! observable generation file mtimes rounded down to whole seconds. Existing
-//! rows have no checksum after migration.
+//! observable generation file mtimes rounded down to whole seconds. Rows
+//! from versions 1 through 3 receive a NULL checksum during migration.
 //!
 //! PUT creates a fresh file exclusively, streams the generation, synchronizes
 //! the file and its directory, and commits the catalog reference in SQLite
@@ -61,16 +62,20 @@ use tempfile::{NamedTempFile, TempPath};
 mod conditional;
 pub mod listing;
 pub mod maintenance;
+mod multipart;
 mod space;
 
 pub use conditional::{CreateUpload, PutCondition};
 use conditional::{DeleteWatches, PublicationCondition};
+pub use multipart::{MAX_MULTIPART_UPLOADS, MultipartUploadInfo};
 
 const APPLICATION_ID: i32 = 0x5354_5241;
 const LEGACY_SCHEMA_VERSION: i32 = 1;
 const CONTENT_ENCODING_SCHEMA_VERSION: i32 = 2;
 const LAST_MODIFIED_SCHEMA_VERSION: i32 = 3;
-const SCHEMA_VERSION: i32 = 4;
+const CHECKSUM_SCHEMA_VERSION: i32 = 4;
+const MULTIPART_SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = MULTIPART_SCHEMA_VERSION;
 const ADD_CONTENT_ENCODING: &str = "ALTER TABLE objects ADD COLUMN content_encoding TEXT";
 // SQLite requires a default when adding a NOT NULL column to an existing table.
 // The migration fills every row and all PUTs set this column explicitly.
@@ -124,6 +129,8 @@ macro_rules! storage_boundary {
 pub enum Error {
     NoSuchBucket,
     NoSuchKey,
+    NoSuchUpload,
+    TooManyUploads,
     BucketAlreadyExists,
     BucketNotEmpty,
     BucketUploadInProgress,
@@ -142,8 +149,10 @@ impl fmt::Display for Error {
         match self {
             Self::NoSuchBucket => f.write_str("bucket does not exist"),
             Self::NoSuchKey => f.write_str("object key does not exist"),
+            Self::NoSuchUpload => f.write_str("multipart upload does not exist"),
+            Self::TooManyUploads => f.write_str("active multipart upload limit reached"),
             Self::BucketAlreadyExists => f.write_str("bucket already exists"),
-            Self::BucketNotEmpty => f.write_str("bucket contains objects"),
+            Self::BucketNotEmpty => f.write_str("bucket contains objects or multipart uploads"),
             Self::BucketUploadInProgress => f.write_str("bucket has an active upload; retry later"),
             Self::PreconditionFailed => f.write_str("object does not satisfy the PUT condition"),
             Self::ConditionalRequestConflict => {
@@ -391,7 +400,7 @@ impl Store {
     }
 
     /// Commits removal of an existing empty bucket, allowing immediate name reuse.
-    /// A bucket with objects returns [Error::BucketNotEmpty]. An empty bucket
+    /// A bucket with objects or multipart uploads returns [Error::BucketNotEmpty]. An empty bucket
     /// with a registered PUT returns [Error::BucketUploadInProgress]; retry
     /// after the upload finishes or is cancelled. A commit error can leave the
     /// outcome unknown. Unreferenced generations are reclaimed by offline GC.
@@ -401,6 +410,7 @@ impl Store {
         let nonempty: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM objects WHERE bucket = ?1)
+                     OR EXISTS(SELECT 1 FROM multipart_uploads WHERE bucket = ?1)
                  FROM buckets WHERE name = ?1",
                 [bucket.as_bytes()],
                 |row| row.get(0),
@@ -847,6 +857,9 @@ fn open_catalog(root: &Path, generations: &Path) -> Result<Connection, Error> {
         (APPLICATION_ID, LEGACY_SCHEMA_VERSION..=SCHEMA_VERSION) => {
             maintenance::require_dir(generations)?;
             maintenance::check_catalog_schema(&catalog, version)?;
+            if version >= MULTIPART_SCHEMA_VERSION {
+                multipart::check_catalog_uploads(&catalog)?;
+            }
             false
         }
         (0, 0) => {
@@ -913,7 +926,12 @@ fn upgrade_catalog(
             backfill_last_modified(transaction, generations)?;
         }
     }
-    transaction.execute(ADD_CHECKSUM, [])?;
+    if version < CHECKSUM_SCHEMA_VERSION {
+        transaction.execute(ADD_CHECKSUM, [])?;
+    }
+    if version < MULTIPART_SCHEMA_VERSION {
+        transaction.execute_batch(multipart::SCHEMA)?;
+    }
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }

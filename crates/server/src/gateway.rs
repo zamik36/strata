@@ -20,11 +20,13 @@ use s3s::checksum::ChecksumHasher;
 use s3s::config::{S3Config, StaticConfigProvider};
 use s3s::crypto::{Checksum, Crc32, Crc64Nvme, Md5};
 use s3s::dto::{
-    Bucket, ChecksumMode, ChecksumType, CommonPrefix, CreateBucketInput, CreateBucketOutput,
-    DeleteBucketInput, DeleteBucketOutput, DeleteObjectInput, DeleteObjectOutput, ETag,
-    ETagCondition, EncodingType, GetObjectInput, GetObjectOutput, HeadBucketInput,
-    HeadBucketOutput, HeadObjectInput, HeadObjectOutput, ListBucketsInput, ListBucketsOutput,
-    ListObjectsV2Input, ListObjectsV2Output, Object, ObjectStorageClass, Owner, PutObjectInput,
+    AbortMultipartUploadInput, AbortMultipartUploadOutput, Bucket, ChecksumMode, ChecksumType,
+    CommonPrefix, CreateBucketInput, CreateBucketOutput, CreateMultipartUploadInput,
+    CreateMultipartUploadOutput, DeleteBucketInput, DeleteBucketOutput, DeleteObjectInput,
+    DeleteObjectOutput, ETag, ETagCondition, EncodingType, GetObjectInput, GetObjectOutput,
+    HeadBucketInput, HeadBucketOutput, HeadObjectInput, HeadObjectOutput, ListBucketsInput,
+    ListBucketsOutput, ListMultipartUploadsInput, ListMultipartUploadsOutput, ListObjectsV2Input,
+    ListObjectsV2Output, MultipartUpload, Object, ObjectStorageClass, Owner, PutObjectInput,
     PutObjectOutput, Range, StreamingBlob,
 };
 use s3s::header::{
@@ -44,7 +46,7 @@ use strata_store::listing::{
     MAX_BUCKETS_PER_PAGE, MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
 };
 use strata_store::{
-    Error as StoreError, ObjectChecksum, ObjectReader, PutCondition, Store,
+    Error as StoreError, MAX_MULTIPART_UPLOADS, ObjectChecksum, ObjectReader, PutCondition, Store,
     validate_content_encoding,
 };
 
@@ -112,8 +114,15 @@ impl S3Access for LocalProfile {
             "GetObject" | "HeadObject" => {
                 &["range", "if-match", "if-none-match", "x-amz-checksum-mode"]
             }
-            "CreateBucket" | "HeadBucket" | "DeleteBucket" | "DeleteObject" | "ListBuckets"
-            | "ListObjectsV2" => &[],
+            "CreateMultipartUpload" => &["content-type", "content-encoding"],
+            "CreateBucket"
+            | "HeadBucket"
+            | "DeleteBucket"
+            | "DeleteObject"
+            | "ListBuckets"
+            | "ListObjectsV2"
+            | "AbortMultipartUpload"
+            | "ListMultipartUploads" => &[],
             _ => return Err(S3ErrorCode::NotImplemented.into()),
         };
         let query = cx.uri().query().unwrap_or_default();
@@ -121,6 +130,11 @@ impl S3Access for LocalProfile {
             check_list_objects_query(query)?;
         } else if operation == "ListBuckets" {
             check_list_buckets_query(query)?;
+        } else if matches!(
+            operation,
+            "CreateMultipartUpload" | "AbortMultipartUpload" | "ListMultipartUploads"
+        ) {
+            check_multipart_query(query, operation)?;
         } else if !query.is_empty() && query.strip_prefix("x-id=") != Some(operation) {
             return Err(s3_error!(NotImplemented, "Unsupported query parameters"));
         }
@@ -196,6 +210,11 @@ impl S3Access for LocalProfile {
                 }
             }
         } else {
+            if operation == "CreateMultipartUpload"
+                && let Some(value) = headers.get(CONTENT_ENCODING)
+            {
+                validate_content_encoding(value.as_bytes()).map_err(store_error)?;
+            }
             if matches!(operation, "GetObject" | "HeadObject") {
                 if headers
                     .get(&X_AMZ_CHECKSUM_MODE)
@@ -269,6 +288,34 @@ impl S3Access for LocalProfile {
         });
         Ok(())
     }
+}
+
+pub(crate) fn check_multipart_query(query: &str, operation: &str) -> S3Result<()> {
+    let mut seen_subresource = false;
+    let mut seen_x_id = false;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let seen = match name {
+            "uploads" if operation != "AbortMultipartUpload" && value.is_empty() => {
+                &mut seen_subresource
+            }
+            "uploadId" if operation == "AbortMultipartUpload" && !value.is_empty() => {
+                &mut seen_subresource
+            }
+            "x-id" if value == operation => &mut seen_x_id,
+            _ => return Err(s3_error!(NotImplemented, "Unsupported query parameters")),
+        };
+        if std::mem::replace(seen, true) {
+            return Err(s3_error!(
+                InvalidArgument,
+                "Duplicate query parameter: {name}"
+            ));
+        }
+    }
+    if !seen_subresource {
+        return Err(s3_error!(InvalidArgument, "Missing multipart subresource"));
+    }
+    Ok(())
 }
 
 fn is_quoted_strong_etag(value: &[u8]) -> bool {
@@ -414,6 +461,120 @@ impl S3 for Gateway {
         let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
         blocking(slot, move || {
             list_objects_output(&store, request.input, &credentials)
+        })
+        .await
+    }
+
+    async fn create_multipart_upload(
+        &self,
+        request: S3Request<CreateMultipartUploadInput>,
+    ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
+        let (store, slot) = self.storage(&request)?;
+        let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
+        let input = request.input;
+        if !is_xml_text(&input.key) {
+            return Err(s3_error!(
+                InvalidArgument,
+                "The key cannot be represented in XML"
+            ));
+        }
+        blocking(slot, move || {
+            let upload_id = store
+                .create_multipart_upload(
+                    &input.bucket,
+                    &input.key,
+                    &credentials.access_key,
+                    input.content_type.as_deref(),
+                    input.content_encoding.as_deref(),
+                )
+                .map_err(|error| match &error {
+                    StoreError::Io(source) if source.kind() == std::io::ErrorKind::InvalidInput => {
+                        s3_error!(InvalidArgument, "Invalid multipart upload metadata")
+                    }
+                    _ => store_error(error),
+                })?;
+            let escape_cr = input.key.contains('\r');
+            let mut response = S3Response::new(CreateMultipartUploadOutput {
+                bucket: Some(input.bucket),
+                key: Some(input.key),
+                upload_id: Some(upload_id),
+                ..Default::default()
+            });
+            if escape_cr {
+                response.extensions.insert(EscapeXmlCarriageReturns);
+            }
+            Ok(response)
+        })
+        .await
+    }
+
+    async fn abort_multipart_upload(
+        &self,
+        request: S3Request<AbortMultipartUploadInput>,
+    ) -> S3Result<S3Response<AbortMultipartUploadOutput>> {
+        let (store, slot) = self.storage(&request)?;
+        let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
+        let scoped = self.keys.grant(&credentials.access_key)?.is_some();
+        let input = request.input;
+        blocking(slot, move || {
+            store
+                .abort_multipart_upload(
+                    &input.bucket,
+                    &input.key,
+                    &input.upload_id,
+                    scoped.then_some(credentials.access_key.as_str()),
+                )
+                .map_err(store_error)?;
+            Ok(S3Response::new(AbortMultipartUploadOutput::default()))
+        })
+        .await
+    }
+
+    async fn list_multipart_uploads(
+        &self,
+        request: S3Request<ListMultipartUploadsInput>,
+    ) -> S3Result<S3Response<ListMultipartUploadsOutput>> {
+        let (store, slot) = self.storage(&request)?;
+        let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
+        let scoped = self.keys.grant(&credentials.access_key)?.is_some();
+        let bucket = request.input.bucket;
+        blocking(slot, move || {
+            let uploads = store
+                .list_multipart_uploads(&bucket, scoped.then_some(credentials.access_key.as_str()))
+                .map_err(store_error)?;
+            let mut escape_cr = false;
+            let uploads = uploads
+                .into_iter()
+                .map(|upload| {
+                    if !is_xml_text(&upload.key) {
+                        return Err(s3_error!(
+                            InvalidArgument,
+                            "A multipart upload key cannot be represented in XML"
+                        ));
+                    }
+                    escape_cr |= upload.key.contains('\r');
+                    Ok(MultipartUpload {
+                        initiated: Some(upload.initiated.into()),
+                        key: Some(upload.key),
+                        storage_class: Some(s3s::dto::StorageClass::from_static(
+                            s3s::dto::StorageClass::STANDARD,
+                        )),
+                        upload_id: Some(upload.upload_id),
+                        ..Default::default()
+                    })
+                })
+                .collect::<S3Result<Vec<_>>>()?;
+            let mut response = S3Response::new(ListMultipartUploadsOutput {
+                bucket: Some(bucket),
+                is_truncated: Some(false),
+                max_uploads: Some(MAX_MULTIPART_UPLOADS as i32),
+                uploads: Some(uploads),
+                ..Default::default()
+            });
+            if escape_cr {
+                response.extensions.insert(EscapeXmlCarriageReturns);
+            }
+            Ok(response)
         })
         .await
     }
@@ -879,26 +1040,24 @@ fn list_objects_output(
         ..Default::default()
     });
     if escape_cr {
-        response.extensions.insert(EscapeListingCarriageReturns);
+        response.extensions.insert(EscapeXmlCarriageReturns);
     }
     Ok(response)
 }
 
 #[derive(Clone)]
-struct EscapeListingCarriageReturns;
+struct EscapeXmlCarriageReturns;
 
-pub(crate) fn escape_listing_carriage_returns(
-    mut response: HttpResponse,
-) -> S3Result<HttpResponse> {
+pub(crate) fn escape_xml_carriage_returns(mut response: HttpResponse) -> S3Result<HttpResponse> {
     if response
         .extensions_mut()
-        .remove::<EscapeListingCarriageReturns>()
+        .remove::<EscapeXmlCarriageReturns>()
         .is_none()
     {
         return Ok(response);
     }
 
-    // s3s buffers ListObjectsV2 XML and escapes markup, but emits CR verbatim.
+    // s3s buffers these XML responses and escapes markup, but emits CR verbatim.
     // XML parsers normalize literal CR and CRLF, so escape CR after serialization.
     let body = response
         .body_mut()
@@ -1057,6 +1216,8 @@ fn store_error(error: StoreError) -> S3Error {
     let code = match error {
         StoreError::NoSuchBucket => S3ErrorCode::NoSuchBucket,
         StoreError::NoSuchKey => S3ErrorCode::NoSuchKey,
+        StoreError::NoSuchUpload => S3ErrorCode::NoSuchUpload,
+        StoreError::TooManyUploads => S3ErrorCode::SlowDown,
         StoreError::BucketAlreadyExists => S3ErrorCode::BucketAlreadyOwnedByYou,
         StoreError::BucketNotEmpty => S3ErrorCode::BucketNotEmpty,
         StoreError::BucketUploadInProgress => S3ErrorCode::OperationAborted,

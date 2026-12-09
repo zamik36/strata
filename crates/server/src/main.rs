@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hyper::body::{Body as _, Incoming};
-use hyper::header::{AUTHORIZATION, TRANSFER_ENCODING};
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, TRANSFER_ENCODING};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, StatusCode};
@@ -296,8 +296,30 @@ fn check_transport(
     {
         return Err(S3ErrorCode::AccessDenied.into());
     }
-    // Omit form authentication before s3s can read its body.
-    if !matches!(
+    // Admit only the multipart initiation route to s3s's POST handling.
+    if request.method() == Method::POST {
+        gateway::check_multipart_query(
+            request.uri().query().unwrap_or_default(),
+            "CreateMultipartUpload",
+        )?;
+        let path = percent_encoding::percent_decode_str(request.uri().path())
+            .decode_utf8()
+            .map_err(|_| S3ErrorCode::InvalidURI)?;
+        if !s3s::path::parse_path_style(&path).is_ok_and(|path| path.as_object().is_some()) {
+            return Err(S3ErrorCode::NotImplemented.into());
+        }
+        if request.headers().get_all(CONTENT_TYPE).iter().any(|value| {
+            value.to_str().ok().is_some_and(|value| {
+                let media_type = value.split(';').next().unwrap_or_default().trim();
+                media_type.split_once('/').is_some_and(|(kind, subtype)| {
+                    kind.trim().eq_ignore_ascii_case("multipart")
+                        && subtype.trim().eq_ignore_ascii_case("form-data")
+                })
+            })
+        }) {
+            return Err(S3ErrorCode::NotImplemented.into());
+        }
+    } else if !matches!(
         *request.method(),
         Method::PUT | Method::GET | Method::HEAD | Method::DELETE
     ) {
@@ -373,7 +395,7 @@ async fn handle(
                     .downcast::<S3Error>()
                     .map_or_else(|_| S3ErrorCode::InternalError.into(), |error| *error)
             })
-            .and_then(gateway::escape_listing_carriage_returns),
+            .and_then(gateway::escape_xml_carriage_returns),
         Err(error) => Err(error),
     };
     let mut response = result
