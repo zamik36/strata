@@ -1,6 +1,6 @@
 """Exercise multipart upload, recovery and publication with boto3/botocore 1.36.0.
 
-Install with `python -m pip install boto3==1.36.0 botocore==1.36.0`.
+Install with `python -m pip install boto3==1.36.0 botocore==1.36.0 s3transfer==0.11.3`.
 Run with `python tools/s3_multipart_sessions_smoke.py SERVER ADMIN`.
 Pass `--aws-cli PATH_TO_AWS` to also exercise AWS CLI 2.23.0.
 """

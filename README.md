@@ -29,7 +29,9 @@ aws --endpoint-url $endpoint s3api get-object --bucket demo-bucket --key readme 
 
 ### Загрузка файла частями
 
-Для объектов до 1 ГиБ используйте multipart с профилем `when_required`. В примере boto3 делит файл `archive.bin` на части по 8 МиБ. Сервер опубликует объект после проверки и сборки частей.
+Для объектов до 1 ГиБ используйте boto3 с профилем `when_required`. Пример проверен с boto3 и botocore 1.36.0, s3transfer 0.11.3. Файл `archive.bin` размером от 16 МиБ клиент делит на части по 8 МиБ. Сервер опубликует объект после проверки и сборки частей.
+
+В AWS CLI 2.23.0 для multipart используйте отдельные команды `s3api` с обеими настройками checksum в режиме `when_required`. Команда `aws s3 cp` даже в этом режиме запрашивает CRC64NVME при создании multipart-загрузки и получает `501 NotImplemented`. [Результаты проверки клиентов](docs/MULTIPART.md#профили-клиентов)
 
 ```python
 import boto3
@@ -53,6 +55,8 @@ print(s3.head_object(Bucket="demo-bucket", Key="archive")["ETag"])
 Чтобы найти потерянный ID, запросите список активных сессий бакета. Ключ приложения с `read-write` видит свои загрузки, администратор — все загрузки в бакете. В том же терминале PowerShell можно создать и отменить сессию:
 
 ```powershell
+$env:AWS_REQUEST_CHECKSUM_CALCULATION = 'when_required'
+$env:AWS_RESPONSE_CHECKSUM_VALIDATION = 'when_required'
 $id = aws --endpoint-url $endpoint s3api create-multipart-upload --bucket demo-bucket --key archive --query UploadId --output text
 aws --endpoint-url $endpoint s3api list-multipart-uploads --bucket demo-bucket
 aws --endpoint-url $endpoint s3api abort-multipart-upload --bucket demo-bucket --key archive --upload-id $id

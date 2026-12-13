@@ -28,7 +28,7 @@ jobs:
       - run: cargo +stable run --release --locked --example profile -- README.md
       - run: python tools/profile_corpus.py target/release/examples/profile${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: cargo +stable build --locked --bin strata-server --bin strata-admin -p strata-server -p strata-store
-      - run: python -m pip install boto3==1.36.0 botocore==1.36.0
+      - run: python -m pip install boto3==1.36.0 botocore==1.36.0 s3transfer==0.11.3
       - run: python tools/s3_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }} --admin target/debug/strata-admin${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python tools/s3_listing_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python tools/s3_conditions_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
