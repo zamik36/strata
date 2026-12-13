@@ -1,4 +1,4 @@
-"""Exercise multipart session lifecycle with boto3/botocore 1.36.0.
+"""Exercise multipart upload, recovery and publication with boto3/botocore 1.36.0.
 
 Install with `python -m pip install boto3==1.36.0 botocore==1.36.0`.
 Run with `python tools/s3_multipart_sessions_smoke.py SERVER ADMIN`.
@@ -6,6 +6,8 @@ Pass `--aws-cli PATH_TO_AWS` to also exercise AWS CLI 2.23.0.
 """
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,11 +16,19 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+from collections import Counter
 from contextlib import closing
+from http.client import HTTPConnection
+from urllib.parse import quote, urlsplit
+from xml.etree import ElementTree
 
 import boto3
 import botocore
+from boto3.s3.transfer import TransferConfig
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
 from botocore.config import Config
+from botocore.credentials import Credentials
 
 from s3_smoke import expect_error, read, running_server
 
@@ -29,6 +39,7 @@ KEY = "nested/a + & b"
 OBJECT = {**OWN, "Key": KEY}
 MISSING = {**OWN, "Key": "unpublished"}
 SESSION_LIMIT = 32
+MIB = 1024 * 1024
 
 
 def create(client, obj, **kwargs):
@@ -88,7 +99,7 @@ def check_access(admin, writer, peer, reader, outsider, own_session, admin_sessi
         expect_error(lambda: admin.abort_multipart_upload(**wrong), {404}, "NoSuchUpload")
 
 
-def check_scope_of_slice(admin, session):
+def check_unsupported_options(admin, session):
     for option in (
         {"Prefix": "nested/"}, {"Delimiter": "/"}, {"KeyMarker": KEY},
         {"UploadIdMarker": session["UploadId"]}, {"MaxUploads": 1}, {"EncodingType": "url"},
@@ -96,15 +107,157 @@ def check_scope_of_slice(admin, session):
         expect_error(lambda: admin.list_multipart_uploads(**OWN, **option), {501}, "NotImplemented")
     for option in ({"Metadata": {"unsupported": "value"}}, {"ChecksumAlgorithm": "CRC32"}):
         expect_error(lambda: admin.create_multipart_upload(**OBJECT, **option), {501}, "NotImplemented")
-    expect_error(lambda: admin.list_parts(**session), {501}, "NotImplemented")
-    expect_error(lambda: admin.upload_part(**session, PartNumber=1, Body=b"part"),
-                 {501}, "NotImplemented")
-    expect_error(lambda: admin.complete_multipart_upload(**session), {501}, "NotImplemented")
+
+
+def selection(number, body):
+    return {"PartNumber": number, "ETag": f'"{hashlib.md5(body).hexdigest()}"'}
+
+
+def composite_etag(parts):
+    digests = b"".join(hashlib.md5(part).digest() for part in parts)
+    return f'"{hashlib.md5(digests).hexdigest()}-{len(parts)}"'
+
+
+def complete(client, session, parts):
+    return client.complete_multipart_upload(**session, MultipartUpload={"Parts": parts})
+
+
+def check_invalid_completion(writer, peer, reader, session):
+    first = selection(1, b"first")
+    second = selection(2, b"replacement")
+    for parts, code in (
+        ([second, first], "InvalidPartOrder"),
+        ([first, first], "InvalidPartOrder"),
+        ([selection(2, b"previous")], "InvalidPart"),
+        ([selection(3, b"missing")], "InvalidPart"),
+        ([first, second], "EntityTooSmall"),
+    ):
+        expect_error(lambda: complete(writer, session, parts), {400}, code)
+    expect_error(lambda: complete(peer, session, [second]), {404}, "NoSuchUpload")
+    expect_error(lambda: complete(reader, session, [second]), {403}, "AccessDenied")
+
+
+def check_completion_wire(endpoint, credentials, session):
+    address = urlsplit(endpoint)
+    path = f"/{session['Bucket']}/{quote(session['Key'])}?uploadId={session['UploadId']}"
+    digest = selection(1, b"first")["ETag"]
+    xml = (f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber>"
+           f"<ETag>{digest}</ETag></Part></CompleteMultipartUpload>").encode()
+
+    def reject(payload, code, *, signed=None, suffix=""):
+        headers = {"Host": address.netloc, "Content-Length": str(len(payload))}
+        request = AWSRequest(method="POST", url=endpoint + path + suffix,
+                             data=payload if signed is None else signed, headers=headers)
+        S3SigV4Auth(credentials, "s3", "us-east-1").add_auth(request)
+        with closing(HTTPConnection(address.hostname, address.port, timeout=10)) as connection:
+            connection.request("POST", path + suffix, body=payload, headers=dict(request.headers))
+            response = connection.getresponse()
+            error = ElementTree.fromstring(response.read())
+            assert response.status == 400 and error.findtext("Code") == code, (response.status, error.findtext("Code"))
+            assert error.findtext("RequestId") == response.getheader("x-amz-request-id")
+
+    # Both bodies are valid XML of equal length. Only the signed whitespace differs.
+    reject(xml + b" ", "BadDigest", signed=xml + b"\n")
+    reject(xml, "InvalidArgument", suffix=f"&uploadId={session['UploadId']}")
+    reject(b'<?xml version="1.0" junk="ignored"?>' + xml, "MalformedXML")
+    reject(b'<?xml version="1.0" encoding="UTF-8" encoding="UTF-16"?>' + xml, "MalformedXML")
+    reject(xml.replace(b'"', b""), "InvalidPart")
+    reject(xml.replace(b"</Part>", b"<ChecksumCRC32>AAAAAA==</ChecksumCRC32></Part>"), "MalformedXML")
+    reject(xml.ljust(64 * 1024 + 1), "EntityTooLarge")
+
+
+def upload_large_object(writer, directory):
+    # Distinct bytes on either side of both 8 MiB boundaries.
+    chunks = [b"a" * (8 * MIB), b"b" * (8 * MIB), b"c" * (5 * MIB)]
+    source = directory / "large.bin"
+    with source.open("wb") as file:
+        for chunk in chunks:
+            file.write(chunk)
+    config = TransferConfig(multipart_threshold=16 * MIB, multipart_chunksize=8 * MIB,
+                            max_concurrency=2, preferred_transfer_client="classic")
+    calls = Counter()
+
+    def observe(model, **kwargs):
+        calls[model.name] += 1
+
+    writer.meta.events.register("after-call.s3", observe)
+    try:
+        writer.upload_file(str(source), OWN["Bucket"], KEY, Config=config,
+                           ExtraArgs={"ContentType": "application/octet-stream", "ContentEncoding": "identity"})
+    finally:
+        writer.meta.events.unregister("after-call.s3", observe)
+    assert calls == {"CreateMultipartUpload": 1, "UploadPart": 3, "CompleteMultipartUpload": 1}, calls
+    print("Transfer manager uploaded 21 MiB in three parts")
+    return composite_etag(chunks), source
+
+
+def verify_large_object(client, etag, source):
+    head = client.head_object(**OBJECT, IfMatch=etag)
+    assert head["ETag"] == etag and head["ContentLength"] == source.stat().st_size
+    assert head["ContentEncoding"] == "identity" and head["ContentType"] == "application/octet-stream"
+    metadata, payload = read(client, OBJECT)
+    assert metadata["ETag"] == etag and payload == source.read_bytes()
+    for offset in (8 * MIB, 16 * MIB):
+        response, span = read(client, OBJECT, Range=f"bytes={offset - 7}-{offset + 8}")
+        assert response["ETag"] == etag and span == payload[offset - 7:offset + 9]
+    assert client.list_objects_v2(**OWN)["Contents"][0]["ETag"] == etag
+    expect_error(lambda: client.get_object(**OBJECT, IfNoneMatch=etag), {304})
+
+
+def check_parts(client, session, expected):
+    response = client.list_parts(**session)
+    assert all(response[field] == value for field, value in session.items()), response
+    assert response["IsTruncated"] is False and response["MaxParts"] == 128, response
+    entries = response.get("Parts", [])
+    assert [part["PartNumber"] for part in entries] == sorted(expected), entries
+    for part in entries:
+        body = expected[part["PartNumber"]]
+        assert part["Size"] == len(body), part
+        assert part["ETag"] == f'"{hashlib.md5(body).hexdigest()}"', part
+        assert part["LastModified"].utcoffset().total_seconds() == 0, part
+    return entries
+
+
+def send_part(client, session, number, body):
+    digest = hashlib.md5(body)
+    result = client.upload_part(**session, PartNumber=number, Body=body,
+                                ContentMD5=base64.b64encode(digest.digest()).decode("ascii"))
+    assert result["ETag"] == f'"{digest.hexdigest()}"', result
+
+
+def check_part_replacement(admin, writer, peer, reader, outsider, session):
+    check_parts(writer, session, {})
+    send_part(writer, session, 128, b"")
+    send_part(writer, session, 2, b"previous")
+    send_part(writer, session, 1, b"first")
+    send_part(writer, session, 2, b"replacement")
+    expected = {1: b"first", 2: b"replacement", 128: b""}
+    entries = check_parts(admin, session, expected)
+    for client, status, code in ((peer, 404, "NoSuchUpload"), (reader, 403, "AccessDenied"),
+                                 (outsider, 403, "AccessDenied")):
+        expect_error(lambda: client.list_parts(**session), {status}, code)
+        expect_error(lambda: client.upload_part(**session, PartNumber=1, Body=b"denied"),
+                     {status}, code)
+    for mismatch in ({"Key": "wrong-key"}, OTHER):
+        wrong = {**session, **mismatch}
+        expect_error(lambda: admin.list_parts(**wrong), {404}, "NoSuchUpload")
+        expect_error(lambda: admin.upload_part(**wrong, PartNumber=1, Body=b"wrong"),
+                     {404}, "NoSuchUpload")
+    expect_error(lambda: writer.upload_part(**session, PartNumber=2, Body=b"corrupt",
+                                           ContentMD5="1B2M2Y8AsgTpgAmY7PhCfg=="), {400}, "BadDigest")
+    expect_error(lambda: writer.upload_part(**session, PartNumber=129, Body=b"invalid"),
+                 {400}, "InvalidArgument")
+    expect_error(lambda: writer.upload_part(**session, PartNumber=2, Body=b"checksum",
+                                           ChecksumAlgorithm="CRC32"), {501}, "NotImplemented")
+    expect_error(lambda: writer.list_parts(**session, MaxParts=1), {501}, "NotImplemented")
+    assert check_parts(writer, session, expected) == entries
+    return expected, entries
 
 
 def check_xml_key_round_trip(admin):
     session = create(admin, {**OTHER, "Key": "a\rb"})
     listing(admin, OTHER, [session])
+    check_parts(admin, session, {})
     abort(admin, session)
     expect_error(lambda: admin.create_multipart_upload(**OTHER, Key="unsupported\x01"),
                  {400}, "InvalidArgument")
@@ -163,7 +316,23 @@ def check_cli(aws, endpoint, env, writer_id, profile):
         ], response
         if options:
             assert response["IsTruncated"] is False and response["MaxUploads"] == SESSION_LIMIT, response
-    call("abort-multipart-upload", *obj, "--upload-id", upload_id)
+    if profile == "when_required":
+        body = Path(env["AWS_CONFIG_FILE"]).parent / "part.bin"
+        body.write_bytes(b"cli part")
+        session = [*obj, "--upload-id", upload_id]
+        part = json.loads(call("upload-part", *session, "--part-number", "1", "--body", str(body)))
+        parts = json.loads(call("list-parts", *session))
+        assert [(p["PartNumber"], p["ETag"], p["Size"]) for p in parts["Parts"]] == [
+            (1, part["ETag"], body.stat().st_size)
+        ], parts
+        document = body.with_suffix(".json")
+        document.write_text(json.dumps({"Parts": [selection(1, body.read_bytes())]}), encoding="utf-8")
+        completed = json.loads(call("complete-multipart-upload", *session,
+                                    "--multipart-upload", f"file://{document}"))
+        assert completed["ETag"] == composite_etag([body.read_bytes()]), completed
+        call("delete-object", *obj)
+    else:
+        call("abort-multipart-upload", *obj, "--upload-id", upload_id)
     call("abort-multipart-upload", *obj, "--upload-id", upload_id, expected_error=b"(NoSuchUpload)")
     print(f"AWS CLI multipart session smoke passed ({profile})")
 
@@ -240,18 +409,25 @@ def exercise(binary, maintenance, aws, directory):
         print("Boto3 multipart session smoke passed (when_supported)")
         check_xml_key_round_trip(admin)
         own_session = create(writer, OBJECT, ContentType="text/plain", ContentEncoding="gzip")
-        admin_session = create(admin, OBJECT)
+        admin_session = create(admin, OBJECT, ContentType="text/plain")
         unpublished = create(writer, MISSING)
         active = [own_session, admin_session, unpublished]
         check_access(admin, writer, peer, reader, outsider, own_session, admin_session)
-        check_scope_of_slice(admin, own_session)
+        check_unsupported_options(admin, own_session)
+        expected, entries = check_part_replacement(admin, writer, peer, reader, outsider, own_session)
+        check_invalid_completion(writer, peer, reader, own_session)
+        check_completion_wire(endpoint, Credentials(writer_id, env[writer_id]), own_session)
+        check_parts(admin, admin_session, {})
+        send_part(admin, admin_session, 3, b"restored")
         check_limit(admin, writer, active)
         all_entries = listing(admin, OWN, active)
         own_entries = listing(writer, OWN, [own_session, unpublished])
         assert object_state(admin) == baseline
 
     check_stored_metadata(root, own_session)
+    subprocess.run([maintenance, "gc", root, "--apply"], check=True, timeout=30)
     with running_server(binary, root, port, env, *options):
+        assert check_parts(writer, own_session, expected) == entries
         assert listing(admin, OWN, active) == all_entries
         assert listing(writer, OWN, [own_session, unpublished]) == own_entries
         assert object_state(admin) == baseline
@@ -265,17 +441,42 @@ def exercise(binary, maintenance, aws, directory):
         assert listing(writer, OWN, [own_session, unpublished]) == own_entries
         assert object_state(admin) == baseline
         expect_error(lambda: peer.abort_multipart_upload(**own_session), {404}, "NoSuchUpload")
+        assert check_parts(writer, own_session, expected) == entries
         abort(writer, own_session)
+        expect_error(lambda: writer.list_parts(**own_session), {404}, "NoSuchUpload")
+        expect_error(lambda: writer.upload_part(**own_session, PartNumber=1, Body=b"late"),
+                     {404}, "NoSuchUpload")
         expect_error(lambda: writer.abort_multipart_upload(**own_session), {404}, "NoSuchUpload")
         # Recover a lost upload ID from the admin list.
         lost = next(entry for entry in admin.list_multipart_uploads(**OWN)["Uploads"]
                     if entry["Key"] == "unpublished")
         abort(admin, {**MISSING, "UploadId": lost["UploadId"]})
         listing(admin, OWN, [admin_session])
-        abort(admin, admin_session)
         assert object_state(admin) == baseline
+        parts = [selection(3, b"restored")]
+        result = complete(admin, admin_session, parts)
+        assert result["ETag"] == composite_etag([b"restored"]), result
+        assert result["Key"] == KEY and result["Bucket"] == OWN["Bucket"]
+        expect_error(lambda: complete(admin, admin_session, parts), {404}, "NoSuchUpload")
+        restored_meta, restored_body = read(admin, OBJECT)
+        assert restored_meta["ContentType"] == "text/plain" and restored_body == b"restored"
         listing(writer, OWN, [])
         listing(admin, OWN, [])
+        etag, source = upload_large_object(writer, directory)
+        verify_large_object(admin, etag, source)
+        listing(admin, OWN, [])
+
+    final_snapshot, final_root = directory / "completed-snapshot", directory / "completed"
+    subprocess.run([maintenance, "gc", restored, "--apply"], check=True, timeout=30)
+    subprocess.run([maintenance, "export", restored, final_snapshot], check=True, timeout=30)
+    subprocess.run([maintenance, "restore", final_snapshot, final_root], check=True, timeout=30)
+    with running_server(binary, final_root, port, env, *options):
+        verify_large_object(writer, etag, source)
+        expect_error(lambda: writer.put_object(**OBJECT, Body=b"denied", IfMatch='"wrong"'),
+                     {412}, "PreconditionFailed")
+        single = writer.put_object(**OBJECT, Body=b"single", IfMatch=etag)
+        assert single["ETag"] == selection(1, b"single")["ETag"]
+        assert admin.head_object(**OBJECT)["ETag"] == single["ETag"]
         admin.delete_object(**OBJECT)
         admin.delete_bucket(**OWN)
     print(f"Multipart session smoke passed with boto3 {boto3.__version__} / "

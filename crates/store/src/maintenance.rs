@@ -1,4 +1,4 @@
-//! Offline snapshot export, restore and garbage collection for catalog v1–v5.
+//! Offline snapshot export, restore and garbage collection for catalogs v1–v7.
 //!
 //! An input and the destination's parent are local, operator-controlled
 //! directories. Keep the snapshot unchanged during restore. Store writers
@@ -9,22 +9,25 @@
 //! A snapshot directory contains `catalog.sqlite3`, `generations/` and
 //! `manifest`. The catalog is the checkpointed SQLite database. Generation
 //! names and contents use the store's on-disk format. The binary manifest starts
-//! with the ASCII bytes `STS` and the catalog version byte (1 through 5),
+//! with the ASCII bytes `STS` and the catalog version byte (1 through 7),
 //! followed by the catalog's encoded byte length (u64 little-endian) and
 //! 32-byte unkeyed BLAKE3 digest.
 //! Each reachable generation has one record, in ascending byte order of its
 //! 16-byte ID. A record is the ID followed by the encoded byte length and
 //! BLAKE3 digest, in the same format as the catalog entry. The catalog defines
 //! the number of records. The manifest contains no paths.
-//! Export writes v5. When upgrading a private catalog copy it takes publication
+//! Export writes v7. When upgrading a private catalog copy it takes publication
 //! times from generation mtimes for v1/v2 and preserves catalog times for v3.
 //! Restore validates all supported
-//! versions and publishes a v5 catalog without modifying the snapshot. V1 and v2
+//! versions and publishes a v7 catalog without modifying the snapshot. V1 and v2
 //! snapshots store no timestamp. Restore records the observable snapshot
 //! generation mtimes, which may date from the old copy rather than the upload.
 //! V3 and later timestamps are covered by the catalog digest and independent of
 //! file mtimes. V4 added optional generation CRCs to the catalog. V5 adds empty
-//! multipart sessions to the catalog without adding any generation records.
+//! multipart sessions to the catalog without adding any generation records. V6
+//! adds generation records for active multipart parts, ordered together with
+//! the published object generations. V7 stores part boundaries and composite
+//! ETags for completed objects in the catalog.
 //!
 //! # Publication
 //!
@@ -47,11 +50,13 @@ use strata_generation::Generation;
 use tempfile::TempDir;
 
 use crate::{
-    ADD_CHECKSUM, ADD_CONTENT_ENCODING, ADD_LAST_MODIFIED, APPLICATION_ID, CATALOG_FILE,
-    CHECKSUM_SCHEMA_VERSION, CONTENT_ENCODING_SCHEMA_VERSION, Error, GENERATIONS_DIR, GenerationId,
+    ADD_CHECKSUM, ADD_CONTENT_ENCODING, ADD_LAST_MODIFIED, ADD_MULTIPART_LAYOUT, APPLICATION_ID,
+    CATALOG_FILE, CHECKSUM_SCHEMA_VERSION, COMPLETE_SCHEMA_VERSION,
+    CONTENT_ENCODING_SCHEMA_VERSION, Error, GENERATIONS_DIR, GenerationId,
     LAST_MODIFIED_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, LOCK_FILE, MULTIPART_SCHEMA_VERSION,
-    ObjectChecksum, SCHEMA_VERSION, catalog_checksum, catalog_content_encoding,
-    catalog_last_modified, generation_file_name, multipart, space::SpaceBudget, sync_dir,
+    ObjectChecksum, PARTS_SCHEMA_VERSION, SCHEMA_VERSION, catalog_checksum,
+    catalog_content_encoding, catalog_last_modified, generation_file_name, multipart, object_etag,
+    space::SpaceBudget, sync_dir,
 };
 
 mod gc;
@@ -62,7 +67,9 @@ const LEGACY_MAGIC: [u8; 4] = *b"STS\x01";
 const CONTENT_ENCODING_MAGIC: [u8; 4] = *b"STS\x02";
 const LAST_MODIFIED_MAGIC: [u8; 4] = *b"STS\x03";
 const CHECKSUM_MAGIC: [u8; 4] = *b"STS\x04";
-const MAGIC: [u8; 4] = *b"STS\x05";
+const MULTIPART_MAGIC: [u8; 4] = *b"STS\x05";
+const PARTS_MAGIC: [u8; 4] = *b"STS\x06";
+const MAGIC: [u8; 4] = *b"STS\x07";
 const WAL: &str = "catalog.sqlite3-wal";
 const SHM: &str = "catalog.sqlite3-shm";
 const JOURNAL: &str = "catalog.sqlite3-journal";
@@ -116,16 +123,16 @@ pub fn export(source: &Path, new_dest: &Path) -> Result<(), Error> {
         budget.with_metadata(root, || fs::create_dir(&output_generations))?;
         // SQLite can create WAL/SHM sidecars while reading the staging catalog.
         budget.with_metadata(root, || Ok(()))?;
-        visit_catalog(&catalog_path, SCHEMA_VERSION, |object| {
-            let name = object.file_name();
+        visit_catalog(&catalog_path, SCHEMA_VERSION, |generation| {
+            let name = generation.file_name();
             let digest = copy_generation(
-                &object,
+                &generation,
                 &input_generations.join(&name),
                 &output_generations.join(&name),
                 None,
                 Some(&budget),
             )?;
-            manifest.write_all(&object.id)?;
+            manifest.write_all(&generation.id)?;
             digest.write(&mut manifest)?;
             Ok(())
         })?;
@@ -162,7 +169,9 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
         CONTENT_ENCODING_MAGIC => CONTENT_ENCODING_SCHEMA_VERSION,
         LAST_MODIFIED_MAGIC => LAST_MODIFIED_SCHEMA_VERSION,
         CHECKSUM_MAGIC => CHECKSUM_SCHEMA_VERSION,
-        MAGIC => SCHEMA_VERSION,
+        MULTIPART_MAGIC => MULTIPART_SCHEMA_VERSION,
+        PARTS_MAGIC => PARTS_SCHEMA_VERSION,
+        MAGIC => COMPLETE_SCHEMA_VERSION,
         _ => return Err(invalid_data("unsupported snapshot manifest format")),
     };
 
@@ -178,13 +187,13 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
 
     let output_generations = stage.path().join(GENERATIONS_DIR);
     fs::create_dir(&output_generations)?;
-    let mut objects = visit_catalog(&catalog_path, version, |object| {
-        if read_array(&mut manifest)? != object.id {
+    let mut remaining = visit_catalog(&catalog_path, version, |generation| {
+        if read_array(&mut manifest)? != generation.id {
             return Err(invalid_data("manifest generation ID differs from catalog"));
         }
-        let name = object.file_name();
+        let name = generation.file_name();
         copy_generation(
-            &object,
+            &generation,
             &input_generations.join(&name),
             &output_generations.join(&name),
             Some(FileDigest::read(&mut manifest)?),
@@ -206,11 +215,11 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
         }) {
             return Err(invalid_data("invalid snapshot generation filename"));
         }
-        objects = objects
+        remaining = remaining
             .checked_sub(1)
             .ok_or_else(|| invalid_data("unreferenced snapshot generation"))?;
     }
-    if objects != 0 {
+    if remaining != 0 {
         return Err(invalid_data("missing snapshot generations"));
     }
 
@@ -293,6 +302,12 @@ pub(super) fn check_catalog_schema(catalog: &Connection, version: i32) -> Result
     if version >= MULTIPART_SCHEMA_VERSION {
         reference.execute_batch(multipart::SCHEMA)?;
     }
+    if version >= PARTS_SCHEMA_VERSION {
+        reference.execute_batch(multipart::PARTS_SCHEMA)?;
+    }
+    if version >= COMPLETE_SCHEMA_VERSION {
+        reference.execute(ADD_MULTIPART_LAYOUT, [])?;
+    }
     let mut expected = reference.prepare(SCHEMA)?;
     let mut actual = catalog.prepare(SCHEMA)?;
     let mut expected = expected.query([])?;
@@ -325,14 +340,16 @@ pub(super) fn check_catalog_schema(catalog: &Connection, version: i32) -> Result
     Ok(())
 }
 
-struct Object {
+struct CatalogGeneration<'a> {
     id: GenerationId,
+    is_part: bool,
     len: u64,
     etag: [u8; 16],
     checksum: Option<ObjectChecksum>,
+    multipart_layout: Option<&'a [u8]>,
 }
 
-impl Object {
+impl CatalogGeneration<'_> {
     fn file_name(&self) -> String {
         generation_file_name(self.id)
     }
@@ -411,7 +428,7 @@ fn finish_staged_catalog(path: &Path, catalog: Connection) -> Result<(), Error> 
 fn visit_catalog(
     path: &Path,
     version: i32,
-    visit: impl FnMut(Object) -> Result<(), Error>,
+    visit: impl FnMut(CatalogGeneration<'_>) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let catalog = open_existing_catalog(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     if check_catalog_version(&catalog)? != version {
@@ -419,7 +436,7 @@ fn visit_catalog(
             "snapshot manifest version differs from catalog",
         ));
     }
-    let count = visit_catalog_objects(&catalog, version, visit)?;
+    let count = visit_catalog_generations(&catalog, version, visit)?;
     catalog.close().map_err(|(_, error)| error)?;
     clear_catalog_sidecars(path)?;
     Ok(count)
@@ -436,10 +453,10 @@ fn clear_catalog_sidecars(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn visit_catalog_objects(
+fn visit_catalog_generations(
     catalog: &Connection,
     version: i32,
-    mut visit: impl FnMut(Object) -> Result<(), Error>,
+    mut visit: impl FnMut(CatalogGeneration<'_>) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     check_catalog_schema(catalog, version)?;
     let integrity: String =
@@ -452,13 +469,16 @@ fn visit_catalog_objects(
     if version >= MULTIPART_SCHEMA_VERSION {
         multipart::check_catalog_uploads(catalog)?;
     }
+    if version >= PARTS_SCHEMA_VERSION {
+        multipart::check_catalog_parts(catalog)?;
+    }
     if catalog
         .prepare("PRAGMA main.foreign_key_check")?
         .query([])?
         .next()?
         .is_some()
     {
-        return Err(invalid_data("catalog contains an object with no bucket"));
+        return Err(invalid_data("catalog contains an invalid foreign key"));
     }
     let mut count = 0;
     {
@@ -468,33 +488,63 @@ fn visit_catalog_objects(
             check_utf8(row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?;
         }
 
-        let mut objects = catalog.prepare(match version {
+        // Both generation columns have unique indexes, so SQLite can merge
+        // the object and part scans in manifest order without sorting the catalog.
+        let mut generations = catalog.prepare(match version {
             LEGACY_SCHEMA_VERSION =>
-                "SELECT key, content_type, generation, len, etag, NULL, NULL, NULL FROM objects ORDER BY generation",
+                "SELECT key, content_type, generation, len, etag, NULL, NULL, NULL, NULL FROM objects ORDER BY generation",
             CONTENT_ENCODING_SCHEMA_VERSION =>
-                "SELECT key, content_type, generation, len, etag, content_encoding, NULL, NULL FROM objects ORDER BY generation",
+                "SELECT key, content_type, generation, len, etag, content_encoding, NULL, NULL, NULL FROM objects ORDER BY generation",
             LAST_MODIFIED_SCHEMA_VERSION =>
-                "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, NULL FROM objects ORDER BY generation",
+                "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, NULL, NULL FROM objects ORDER BY generation",
+            PARTS_SCHEMA_VERSION =>
+                "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, checksum, NULL FROM objects
+                 UNION ALL
+                 SELECT NULL, NULL, generation, len, etag, NULL, last_modified, NULL, NULL FROM multipart_parts
+                 ORDER BY generation",
+            COMPLETE_SCHEMA_VERSION =>
+                "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, checksum, multipart_layout FROM objects
+                 UNION ALL
+                 SELECT NULL, NULL, generation, len, etag, NULL, last_modified, NULL, NULL FROM multipart_parts
+                 ORDER BY generation",
             _ =>
-                "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, checksum FROM objects ORDER BY generation",
+                "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, checksum, NULL FROM objects ORDER BY generation",
         })?;
-        let mut objects = objects.query([])?;
-        while let Some(row) = objects.next()? {
-            check_utf8(row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?;
-            catalog_text(row, 1)?;
-            catalog_content_encoding(row, 5)?;
-            if version >= LAST_MODIFIED_SCHEMA_VERSION {
-                catalog_last_modified(row, 6)?;
+        let mut generations = generations.query([])?;
+        while let Some(row) = generations.next()? {
+            // The part catalog has already been checked above. A NULL key
+            // identifies a part, because object keys are NOT NULL.
+            let key = row.get_ref(0)?;
+            let is_part = key == rusqlite::types::ValueRef::Null;
+            if !is_part {
+                check_utf8(key.as_blob().map_err(rusqlite::Error::from)?)?;
+                catalog_text(row, 1)?;
+                catalog_content_encoding(row, 5)?;
+                if version >= LAST_MODIFIED_SCHEMA_VERSION {
+                    catalog_last_modified(row, 6)?;
+                }
             }
             let len = row.get::<_, i64>(3)?;
             if !(0..=strata_generation::MAX_OBJECT_LEN as i64).contains(&len) {
-                return Err(invalid_data("catalog contains an invalid object length"));
+                return Err(invalid_data(
+                    "catalog contains an invalid generation length",
+                ));
             }
-            visit(Object {
+            let etag = row.get(4)?;
+            let multipart_layout = row
+                .get_ref(8)?
+                .as_blob_or_null()
+                .map_err(rusqlite::Error::from)?;
+            if multipart_layout.is_some() {
+                object_etag(etag, multipart_layout, len as u64)?;
+            }
+            visit(CatalogGeneration {
                 id: row.get(2)?,
+                is_part,
                 len: len as u64,
-                etag: row.get(4)?,
+                etag,
                 checksum: catalog_checksum(row, 7)?,
+                multipart_layout,
             })?;
             count += 1;
         }
@@ -515,7 +565,7 @@ fn catalog_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> Result<Option<
 }
 
 fn copy_generation(
-    object: &Object,
+    object: &CatalogGeneration<'_>,
     source: &Path,
     dest: &Path,
     expected: Option<FileDigest>,
@@ -527,9 +577,15 @@ fn copy_generation(
     copy_file(input, dest, expected, budget)
 }
 
-fn verify_generation(object: &Object, input: &mut File) -> Result<(), Error> {
+fn verify_generation(object: &CatalogGeneration<'_>, input: &mut File) -> Result<(), Error> {
     let mut generation = Generation::open(input)?;
-    if generation.id().is_some_and(|id| id != object.id) {
+    // Only objects migrated from older stores can predate sealed IDs.
+    if generation
+        .id()
+        .map_or(object.is_part || object.multipart_layout.is_some(), |id| {
+            id != object.id
+        })
+    {
         return Err(invalid_data("generation ID differs from catalog"));
     }
     if generation.len() != object.len {
@@ -548,10 +604,18 @@ fn verify_generation(object: &Object, input: &mut File) -> Result<(), Error> {
     let mut digest = GenerationDigest {
         etag: md5::Context::new(),
         crc,
+        multipart: object.multipart_layout.map(MultipartDigest::new),
     };
     generation.copy_range(0..object.len, &mut digest)?;
     if digest.etag.finalize().0 != object.etag {
         return Err(invalid_data("generation ETag differs from catalog"));
+    }
+    if let Some(multipart) = digest.multipart
+        && !multipart.matches_layout()
+    {
+        return Err(invalid_data(
+            "generation multipart ETag differs from catalog",
+        ));
     }
     if digest
         .crc
@@ -562,22 +626,81 @@ fn verify_generation(object: &Object, input: &mut File) -> Result<(), Error> {
     Ok(())
 }
 
-struct GenerationDigest {
+struct GenerationDigest<'a> {
     etag: md5::Context,
     crc: Option<(Digest, u64)>,
+    multipart: Option<MultipartDigest<'a>>,
 }
 
-impl Write for GenerationDigest {
+impl Write for GenerationDigest<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.etag.consume(data);
         if let Some((crc, _)) = &mut self.crc {
             crc.update(data);
+        }
+        if let Some(multipart) = &mut self.multipart {
+            multipart.update(data);
         }
         Ok(data.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+struct MultipartDigest<'a> {
+    expected: &'a [u8; 16],
+    lengths: std::slice::Iter<'a, [u8; 4]>,
+    remaining: Option<usize>,
+    part: md5::Context,
+    composite: md5::Context,
+}
+
+impl<'a> MultipartDigest<'a> {
+    fn new(layout: &'a [u8]) -> Self {
+        // The catalog scan validates the size, each part length and the sum.
+        let (expected, lengths) = layout
+            .split_first_chunk()
+            .expect("validated multipart layout");
+        let mut digest = Self {
+            expected,
+            lengths: lengths.as_chunks::<4>().0.iter(),
+            remaining: None,
+            part: md5::Context::new(),
+            composite: md5::Context::new(),
+        };
+        digest.advance();
+        digest
+    }
+
+    fn advance(&mut self) {
+        self.remaining = self
+            .lengths
+            .next()
+            .map(|length| u32::from_le_bytes(*length) as usize);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        while let Some(remaining) = self.remaining {
+            if remaining > data.len() {
+                self.part.consume(data);
+                self.remaining = Some(remaining - data.len());
+                break;
+            }
+            let (part, rest) = data.split_at(remaining);
+            self.part.consume(part);
+            self.composite
+                .consume(std::mem::take(&mut self.part).finalize().0);
+            self.advance();
+            data = rest;
+        }
+    }
+
+    fn matches_layout(mut self) -> bool {
+        // The copy of a zero-length generation never invokes Write::write.
+        self.update(&[]);
+        self.remaining.is_none() && self.composite.finalize().0 == *self.expected
     }
 }
 

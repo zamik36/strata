@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use super::{Error, ObjectMeta, PutUpload};
+use super::{Error, ObjectMeta, PutUpload, object_etag};
 
 /// A precondition on the current object for [`crate::Store::put_conditional`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,7 +17,7 @@ pub enum PutCondition<'a> {
     /// Replace only if the current ETag exactly matches the given unquoted
     /// string, as returned by [`crate::ObjectMeta::etag`]. A mismatch returns
     /// [`Error::PreconditionFailed`] and a missing key returns [`Error::NoSuchKey`].
-    /// Equal plaintext has the same ETag across metadata changes.
+    /// Multipart ETags also depend on how the plaintext is split into parts.
     IfMatch(&'a str),
 }
 
@@ -30,9 +30,9 @@ impl PublicationCondition {
     pub(super) fn check(&self, tx: &Transaction<'_>, bucket: &str, key: &str) -> Result<(), Error> {
         let current = tx
             .query_row(
-                "SELECT etag FROM objects WHERE bucket = ?1 AND key = ?2",
+                "SELECT etag, multipart_layout, len FROM objects WHERE bucket = ?1 AND key = ?2",
                 params![bucket.as_bytes(), key.as_bytes()],
-                |row| row.get::<_, [u8; 16]>(0),
+                |row| object_etag(row.get(0)?, row.get_ref(1)?.as_blob_or_null()?, row.get(2)?),
             )
             .optional()?;
         match (self, current) {
@@ -43,11 +43,7 @@ impl PublicationCondition {
                 Ok(())
             }
             (Self::IfMatch(_), None) => Err(Error::NoSuchKey),
-            (Self::IfMatch(expected), Some(current))
-                if *expected == format!("{:x}", md5::Digest(current)) =>
-            {
-                Ok(())
-            }
+            (Self::IfMatch(expected), Some(current)) if *expected == current => Ok(()),
             _ => Err(Error::PreconditionFailed),
         }
     }

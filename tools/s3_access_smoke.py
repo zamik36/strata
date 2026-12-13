@@ -149,6 +149,10 @@ def check_concurrency(port, env, admin, reader, writer):
     reader_signer = (port, READER_ID, env[READER_ENV])
     admin.put_object(**protected, Body=b"original")
     admin.put_object(**large, Body=payload)
+    upload_id = writer.create_multipart_upload(**protected)["UploadId"]
+    session = {**protected, "UploadId": upload_id}
+    part = writer.upload_part(**session, PartNumber=1, Body=b"pending")
+    selection = {"Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]}
 
     def wait_for_release():
         deadline = time.monotonic() + 5
@@ -175,6 +179,8 @@ def check_concurrency(port, env, admin, reader, writer):
                 assert error.findtext("Code") == "SlowDown"
                 assert headers["x-amz-request-id"] == error.findtext("RequestId")
                 assert error.findtext("RequestId")
+        expect_error(lambda: writer.complete_multipart_upload(**session, MultipartUpload=selection),
+                     {503}, "SlowDown")
         assert read(reader, protected)[1] == b"original"
         expect_error(lambda: writer.put_object(**OTHER, Key="forbidden", Body=b"x"),
                      {403}, "AccessDenied")
@@ -182,6 +188,8 @@ def check_concurrency(port, env, admin, reader, writer):
         with slow.getresponse() as response:
             assert response.status == 200
     wait_for_release()
+    assert writer.list_parts(**session)["Parts"][0]["ETag"] == part["ETag"]
+    writer.abort_multipart_upload(**session)
     assert read(writer, upload)[1] == body
 
     with signed_connection(*writer_signer, "PUT", cancelled, body) as slow:

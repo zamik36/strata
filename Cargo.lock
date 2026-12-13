@@ -1382,6 +1382,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "quick-xml",
  "s3s",
  "serde",
  "serde_json",

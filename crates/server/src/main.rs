@@ -296,17 +296,21 @@ fn check_transport(
     {
         return Err(S3ErrorCode::AccessDenied.into());
     }
-    // Admit only the multipart initiation route to s3s's POST handling.
+    let mut completing = false;
     if request.method() == Method::POST {
-        gateway::check_multipart_query(
-            request.uri().query().unwrap_or_default(),
-            "CreateMultipartUpload",
-        )?;
-        let path = percent_encoding::percent_decode_str(request.uri().path())
-            .decode_utf8()
-            .map_err(|_| S3ErrorCode::InvalidURI)?;
-        if !s3s::path::parse_path_style(&path).is_ok_and(|path| path.as_object().is_some()) {
-            return Err(S3ErrorCode::NotImplemented.into());
+        let query = request.uri().query().unwrap_or_default();
+        completing = query.split('&').any(|pair| pair.starts_with("uploadId="));
+        if completing {
+            gateway::check_multipart_query(query, gateway::COMPLETE_MULTIPART_UPLOAD)?;
+            gateway::completion_body_length(request.headers())?;
+        } else {
+            gateway::check_multipart_query(query, "CreateMultipartUpload")?;
+            let path = percent_encoding::percent_decode_str(request.uri().path())
+                .decode_utf8()
+                .map_err(|_| S3ErrorCode::InvalidURI)?;
+            if !s3s::path::parse_path_style(&path).is_ok_and(|path| path.as_object().is_some()) {
+                return Err(S3ErrorCode::NotImplemented.into());
+            }
         }
         if request.headers().get_all(CONTENT_TYPE).iter().any(|value| {
             value.to_str().ok().is_some_and(|value| {
@@ -346,7 +350,7 @@ fn check_transport(
         return Err(S3ErrorCode::EntityTooLarge.into());
     }
     // The marker is part of the canonical request that s3s authenticates.
-    if native_tls && digest == "UNSIGNED-PAYLOAD" {
+    if native_tls && !completing && digest == "UNSIGNED-PAYLOAD" {
         return Ok(None);
     }
     if digest.starts_with("STREAMING-") || digest == "UNSIGNED-PAYLOAD" {
@@ -355,11 +359,7 @@ fn check_transport(
             "A signed SHA-256 payload digest is required"
         ));
     }
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if !gateway::is_payload_sha256(digest.as_bytes()) {
         return Err(s3_error!(
             InvalidRequest,
             "Invalid x-amz-content-sha256 digest"

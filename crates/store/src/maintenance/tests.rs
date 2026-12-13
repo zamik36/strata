@@ -3,7 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
 use crate::{
-    ObjectChecksum, Store,
+    CompletedPart, ObjectChecksum, PutCondition, Store,
+    listing::{ListEntry, ListObjects},
     tests::{LEGACY_PAYLOAD, write_legacy_store},
 };
 
@@ -205,6 +206,414 @@ fn historical_snapshots_keep_the_time_visible_in_the_snapshot() {
         );
         assert_eq!(fs::read_dir(snapshot).unwrap().count(), 3);
     }
+}
+
+#[test]
+fn v5_snapshot_and_store_preserve_an_active_upload_when_upgraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    store_with_object(&source);
+    let store = Store::open(&source).unwrap();
+    let id = store
+        .create_multipart_upload("bucket", "pending", "owner", Some("text/plain"), None)
+        .unwrap();
+    drop(store);
+    let snapshot = dir.path().join("snapshot");
+    export(&source, &snapshot).unwrap();
+
+    for root in [&source, &snapshot] {
+        let catalog = Connection::open(root.join(CATALOG_FILE)).unwrap();
+        catalog
+            .execute_batch(
+                "ALTER TABLE objects DROP COLUMN multipart_layout;
+                 DROP TABLE multipart_parts; PRAGMA user_version = 5",
+            )
+            .unwrap();
+        catalog.close().unwrap();
+    }
+    let manifest = snapshot.join(MANIFEST);
+    let mut bytes = fs::read(&manifest).unwrap();
+    bytes[..MAGIC.len()].copy_from_slice(&MULTIPART_MAGIC);
+    fs::write(&manifest, bytes).unwrap();
+    update_manifest_digest(
+        &snapshot,
+        &snapshot.join(CATALOG_FILE),
+        CATALOG_DIGEST_OFFSET,
+    );
+
+    assert_eq!(gc(&source, true).unwrap(), GcReport::default());
+    let upgraded = dir.path().join("upgraded");
+    export(&source, &upgraded).unwrap();
+    for (name, snapshot) in [("restored-v5", &snapshot), ("restored-v7", &upgraded)] {
+        let restored = dir.path().join(name);
+        restore(snapshot, &restored).unwrap();
+        let catalog = Connection::open(restored.join(CATALOG_FILE)).unwrap();
+        assert_eq!(
+            check_catalog_version(&catalog).unwrap(),
+            COMPLETE_SCHEMA_VERSION
+        );
+        drop(catalog);
+        let store = Store::open(&restored).unwrap();
+        assert!(store.get("bucket", "key").is_ok());
+        assert!(
+            store
+                .list_parts("bucket", "pending", &id, Some("owner"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn v6_snapshot_preserves_live_parts_and_gc_collects_replaced_and_aborted_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    store_with_object(&source);
+    let store = Store::open(&source).unwrap();
+    let id = store
+        .create_multipart_upload("bucket", "pending", "owner", None, None)
+        .unwrap();
+    store
+        .upload_part("bucket", "pending", &id, Some("owner"), 3, b"old")
+        .unwrap();
+    store
+        .upload_part("bucket", "pending", &id, Some("owner"), 3, b"new")
+        .unwrap();
+    store
+        .upload_part("bucket", "pending", &id, Some("owner"), 1, b"")
+        .unwrap();
+    let expected = store
+        .list_parts("bucket", "pending", &id, Some("owner"))
+        .unwrap();
+    drop(store);
+
+    let snapshot = dir.path().join("snapshot");
+    export(&source, &snapshot).unwrap();
+    for root in [&source, &snapshot] {
+        let catalog = Connection::open(root.join(CATALOG_FILE)).unwrap();
+        catalog
+            .execute_batch(
+                "ALTER TABLE objects DROP COLUMN multipart_layout; PRAGMA user_version = 6",
+            )
+            .unwrap();
+        catalog.close().unwrap();
+    }
+    let manifest = snapshot.join(MANIFEST);
+    let mut bytes = fs::read(&manifest).unwrap();
+    bytes[..PARTS_MAGIC.len()].copy_from_slice(&PARTS_MAGIC);
+    fs::write(&manifest, bytes).unwrap();
+    update_manifest_digest(
+        &snapshot,
+        &snapshot.join(CATALOG_FILE),
+        CATALOG_DIGEST_OFFSET,
+    );
+
+    let dry_run = gc(&source, false).unwrap();
+    assert_eq!(dry_run.candidates, 1);
+    let upgraded = dir.path().join("upgraded");
+    export(&source, &upgraded).unwrap();
+    assert_eq!(
+        fs::read_dir(snapshot.join(GENERATIONS_DIR))
+            .unwrap()
+            .count(),
+        3
+    );
+    for (name, snapshot, magic) in [
+        ("restored-v6", &snapshot, PARTS_MAGIC),
+        ("restored-v7", &upgraded, MAGIC),
+    ] {
+        let mut manifest = BufReader::new(open_file(&snapshot.join(MANIFEST)).unwrap());
+        assert_eq!(read_array(&mut manifest).unwrap(), magic);
+        FileDigest::read(&mut manifest).unwrap();
+        let ids: Vec<GenerationId> = (0..3)
+            .map(|_| {
+                let id = read_array(&mut manifest).unwrap();
+                FileDigest::read(&mut manifest).unwrap();
+                id
+            })
+            .collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(manifest.read(&mut [0]).unwrap(), 0);
+
+        let restored = dir.path().join(name);
+        restore(snapshot, &restored).unwrap();
+        assert_eq!(gc(&restored, true).unwrap(), GcReport::default());
+        let store = Store::open(&restored).unwrap();
+        assert!(store.get("bucket", "key").is_ok());
+        assert_eq!(
+            store
+                .list_parts("bucket", "pending", &id, Some("owner"))
+                .unwrap(),
+            expected,
+        );
+    }
+
+    assert_eq!(gc(&source, true).unwrap(), dry_run);
+    let store = Store::open(&source).unwrap();
+    store
+        .abort_multipart_upload("bucket", "pending", &id, Some("owner"))
+        .unwrap();
+    drop(store);
+    assert_eq!(gc(&source, true).unwrap().candidates, 2);
+    assert_eq!(gc(&source, true).unwrap(), GcReport::default());
+    assert!(Store::open(&source).unwrap().get("bucket", "key").is_ok());
+}
+
+#[test]
+fn legacy_file_with_matching_payload_cannot_replace_a_sealed_part_or_completed_object() {
+    for complete in [false, true] {
+        check_legacy_replacement(complete);
+    }
+}
+
+fn check_legacy_replacement(complete: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let store = Store::open(&source).unwrap();
+    store.create_bucket("bucket").unwrap();
+    let id = store
+        .create_multipart_upload("bucket", "pending", "owner", None, None)
+        .unwrap();
+    let part = store
+        .upload_part("bucket", "pending", &id, None, 1, b"")
+        .unwrap();
+    if complete {
+        store
+            .complete_multipart_upload(
+                "bucket",
+                "pending",
+                &id,
+                None,
+                &[CompletedPart {
+                    number: 1,
+                    etag: part.etag,
+                }],
+            )
+            .unwrap();
+    }
+    drop(store);
+    let snapshot = dir.path().join("snapshot");
+    export(&source, &snapshot).unwrap();
+
+    // Valid empty v1 generation with the same length and MD5, but no ID.
+    let mut legacy = b"STG\x01".to_vec();
+    legacy.extend(0_u64.to_le_bytes());
+    legacy.extend(*blake3::hash(&legacy).as_bytes());
+    assert!(Generation::open(Cursor::new(&legacy)).unwrap().is_empty());
+    let active = generation(&snapshot);
+    fs::write(
+        source
+            .join(GENERATIONS_DIR)
+            .join(active.file_name().unwrap()),
+        &legacy,
+    )
+    .unwrap();
+    fs::write(&active, legacy).unwrap();
+    update_manifest_digest(&snapshot, &active, GENERATION_DIGEST_OFFSET);
+    if complete {
+        let store = Store::open(&source).unwrap();
+        assert!(matches!(
+            store.get("bucket", "pending"),
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+    let orphan = source.join(GENERATIONS_DIR).join(".put-Ab12Cd");
+    fs::write(&orphan, b"orphan").unwrap();
+    let dest = dir.path().join("dest");
+    for result in [
+        gc(&source, true).map(|_| ()),
+        export(&source, &dest),
+        restore(&snapshot, &dest),
+    ] {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("generation ID differs")
+        );
+    }
+    assert!(orphan.exists());
+    assert!(!dest.exists());
+}
+
+#[test]
+fn completed_objects_preserve_etags_and_offline_checks_reject_corrupt_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let store = Store::open(&source).unwrap();
+    store.create_bucket("bucket").unwrap();
+    let id = store
+        .create_multipart_upload("bucket", "key", "owner", None, None)
+        .unwrap();
+    let body = vec![b'x'; multipart::MIN_PART_BYTES + 3];
+    let first = store
+        .upload_part("bucket", "key", &id, None, 2, &body)
+        .unwrap();
+    let last = store
+        .upload_part("bucket", "key", &id, None, 7, b"")
+        .unwrap();
+    let parts = [first, last].map(|part| CompletedPart {
+        number: part.number,
+        etag: part.etag,
+    });
+    let completed = store
+        .complete_multipart_upload("bucket", "key", &id, None, &parts)
+        .unwrap();
+    drop(store);
+
+    let snapshot = dir.path().join("snapshot");
+    export(&source, &snapshot).unwrap();
+    assert_eq!(gc(&source, true).unwrap().candidates, 2);
+    assert_eq!(gc(&source, true).unwrap(), GcReport::default());
+    let restored = dir.path().join("restored");
+    restore(&snapshot, &restored).unwrap();
+    let store = Store::open(&restored).unwrap();
+    let page = store
+        .list_objects(
+            "bucket",
+            ListObjects {
+                prefix: "",
+                group_by_slash: false,
+                start_after: None,
+                after: None,
+                limit: 1,
+            },
+        )
+        .unwrap();
+    let [ListEntry::Object(listed)] = page.entries.as_slice() else {
+        panic!("expected the completed object");
+    };
+    assert_eq!(listed.etag, completed.etag);
+    assert_eq!(
+        store.get("bucket", "key").unwrap().meta.etag,
+        completed.etag
+    );
+    let plaintext_etag = format!("{:x}", md5::compute(&body));
+    assert!(matches!(
+        store.put_conditional(
+            "bucket",
+            "key",
+            &b"new"[..],
+            None,
+            PutCondition::IfMatch(&plaintext_etag)
+        ),
+        Err(Error::PreconditionFailed)
+    ));
+    let replaced = store
+        .put_conditional(
+            "bucket",
+            "key",
+            &b"new"[..],
+            None,
+            PutCondition::IfMatch(&listed.etag),
+        )
+        .unwrap();
+    assert_eq!(replaced.etag, format!("{:x}", md5::compute(b"new")));
+    assert_eq!(store.get("bucket", "key").unwrap().meta.etag, replaced.etag);
+
+    let catalog = Connection::open(source.join(CATALOG_FILE)).unwrap();
+    let layout: Vec<u8> = catalog
+        .query_row("SELECT multipart_layout FROM objects", [], |row| row.get(0))
+        .unwrap();
+    catalog.close().unwrap();
+    let mut wrong_boundaries = layout.clone();
+    // Keep length and count valid but move the final byte into the second part.
+    wrong_boundaries[16..20].copy_from_slice(&((body.len() - 1) as u32).to_le_bytes());
+    wrong_boundaries[20..24].copy_from_slice(&1_u32.to_le_bytes());
+    let orphan = source.join(GENERATIONS_DIR).join(".put-Ab12Cd");
+    fs::write(&orphan, b"orphan").unwrap();
+    let dest = dir.path().join("rejected");
+    for (layout, message) in [
+        (
+            &layout[..layout.len() - 1],
+            "invalid multipart object layout",
+        ),
+        (
+            &wrong_boundaries[..],
+            "generation multipart ETag differs from catalog",
+        ),
+    ] {
+        for root in [&source, &snapshot] {
+            let catalog = Connection::open(root.join(CATALOG_FILE)).unwrap();
+            catalog
+                .execute("UPDATE objects SET multipart_layout = ?1", [layout])
+                .unwrap();
+            catalog.close().unwrap();
+        }
+        update_manifest_digest(
+            &snapshot,
+            &snapshot.join(CATALOG_FILE),
+            CATALOG_DIGEST_OFFSET,
+        );
+        for error in [
+            gc(&source, true).unwrap_err(),
+            export(&source, &dest).unwrap_err(),
+            restore(&snapshot, &dest).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        assert!(orphan.exists());
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn damaged_live_part_prevents_gc_export_and_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let store = Store::open(&source).unwrap();
+    store.create_bucket("bucket").unwrap();
+    let id = store
+        .create_multipart_upload("bucket", "pending", "owner", None, None)
+        .unwrap();
+    store
+        .upload_part("bucket", "pending", &id, None, 1, b"part")
+        .unwrap();
+    drop(store);
+    let snapshot = dir.path().join("snapshot");
+    export(&source, &snapshot).unwrap();
+    let orphan = source.join(GENERATIONS_DIR).join(".put-Ab12Cd");
+    fs::write(&orphan, b"unreachable").unwrap();
+    let active = generation(&snapshot);
+    let source_active = source
+        .join(GENERATIONS_DIR)
+        .join(active.file_name().unwrap());
+
+    // A readable part with an incorrect catalog ETag must fail both kinds
+    // of validation. Rehash the snapshot catalog so its digest also matches.
+    for root in [&source, &snapshot] {
+        let catalog = Connection::open(root.join(CATALOG_FILE)).unwrap();
+        catalog
+            .execute("UPDATE multipart_parts SET etag = zeroblob(16)", [])
+            .unwrap();
+        catalog.close().unwrap();
+    }
+    update_manifest_digest(
+        &snapshot,
+        &snapshot.join(CATALOG_FILE),
+        CATALOG_DIGEST_OFFSET,
+    );
+    let dest = dir.path().join("dest");
+    for err in [
+        gc(&source, true).unwrap_err(),
+        export(&source, &dest).unwrap_err(),
+        restore(&snapshot, &dest).unwrap_err(),
+    ] {
+        assert!(
+            err.to_string()
+                .contains("generation ETag differs from catalog")
+        );
+    }
+    assert!(orphan.exists());
+    assert!(!dest.exists());
+
+    fs::remove_file(source_active).unwrap();
+    fs::write(active, b"corrupt").unwrap();
+    assert!(gc(&source, true).is_err());
+    assert!(export(&source, &dest).is_err());
+    assert!(restore(&snapshot, &dest).is_err());
+    assert!(orphan.exists());
+    assert!(!dest.exists());
 }
 
 #[test]
@@ -585,7 +994,7 @@ fn restore_checks_generation_index_and_later_frame_even_with_matching_hash() {
 fn catalog_validation_applies_to_export_and_restore() {
     for (sql, expected) in [
         (
-            "PRAGMA user_version = 6",
+            "PRAGMA user_version = 8",
             "unsupported store catalog format",
         ),
         (
@@ -594,7 +1003,7 @@ fn catalog_validation_applies_to_export_and_restore() {
         ),
         (
             "PRAGMA ignore_check_constraints = ON; UPDATE objects SET len = -1",
-            "invalid object length",
+            "invalid generation length",
         ),
         (
             "UPDATE objects SET len = len + 1",
@@ -642,7 +1051,7 @@ fn catalog_validation_applies_to_export_and_restore() {
         ),
         (
             "PRAGMA foreign_keys = OFF; UPDATE objects SET bucket = x'00'",
-            "object with no bucket",
+            "invalid foreign key",
         ),
         (
             "INSERT INTO multipart_uploads

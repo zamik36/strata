@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use rusqlite::{OptionalExtension, Row, params};
 
-use crate::{Error, Store, catalog_last_modified, require_bucket};
+use crate::{Error, Store, catalog_last_modified, object_etag, require_bucket};
 
 pub const MAX_OBJECTS_PER_PAGE: usize = 1_000;
 pub const MAX_BUCKETS_PER_LIST: usize = 1_000;
@@ -15,7 +15,7 @@ pub const MAX_KEY_BYTES: usize = 1_024;
 pub const MAX_BUCKET_BYTES: usize = 63;
 const SEEK_BUCKETS: &str = "SELECT name FROM buckets
     WHERE name >= ?1 AND name < ?2 ORDER BY name LIMIT ?3";
-const SEEK_OBJECT: &str = "SELECT key, len, etag, last_modified FROM objects
+const SEEK_OBJECT: &str = "SELECT key, len, etag, last_modified, multipart_layout FROM objects
     WHERE bucket = ?1 AND key >= ?2 AND key < ?3 ORDER BY key LIMIT 1";
 
 pub struct BucketPage {
@@ -48,7 +48,7 @@ pub enum ListEntry {
 pub struct ListedObject {
     pub key: String,
     pub len: u64,
-    /// Lowercase MD5 hex without quotes.
+    /// Unquoted ETag, with a part-count suffix for completed multipart objects.
     pub etag: String,
     /// Catalog timestamp of the visible generation at whole-second precision.
     pub last_modified: SystemTime,
@@ -56,7 +56,7 @@ pub struct ListedObject {
 
 struct CatalogObject {
     len: u64,
-    etag: [u8; 16],
+    etag: String,
     last_modified: SystemTime,
 }
 
@@ -142,9 +142,14 @@ impl Store {
                 let candidate = seek
                     .query_row(params![bucket.as_bytes(), lower, upper], |row| {
                         let key = read_name(row, MAX_KEY_BYTES)?;
+                        let len = row.get(1)?;
                         let object = CatalogObject {
-                            len: row.get(1)?,
-                            etag: row.get(2)?,
+                            len,
+                            etag: object_etag(
+                                row.get(2)?,
+                                row.get_ref(4)?.as_blob_or_null()?,
+                                len,
+                            )?,
                             last_modified: catalog_last_modified(row, 3)?,
                         };
                         Ok((key, object))
@@ -183,7 +188,7 @@ impl Store {
                 Some(object) => ListEntry::Object(ListedObject {
                     key,
                     len: object.len,
-                    etag: format!("{:x}", md5::Digest(object.etag)),
+                    etag: object.etag,
                     last_modified: object.last_modified,
                 }),
                 None => ListEntry::CommonPrefix(key),

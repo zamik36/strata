@@ -2,13 +2,14 @@ use std::fs::{self, Metadata};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::is_put_temp;
+use crate::{PARTS_SCHEMA_VERSION, is_put_temp};
 use rusqlite::{OpenFlags, Statement};
 
 use super::{
     CATALOG_FILE, Error, GENERATIONS_DIR, JOURNAL, SHM, WAL, check_catalog_version, check_kind,
     checked_root, invalid_data, lock_existing_store, open_existing_catalog, open_file,
-    optional_file, require_dir, require_file, sync_dir, verify_generation, visit_catalog_objects,
+    optional_file, require_dir, require_file, sync_dir, verify_generation,
+    visit_catalog_generations,
 };
 
 /// Totals for eligible files in a dry run or files removed by a successful apply.
@@ -42,13 +43,17 @@ pub fn gc(source: &Path, apply: bool) -> Result<GcReport, Error> {
     catalog.busy_timeout(Duration::ZERO)?;
     let snapshot = catalog.transaction()?;
     let version = check_catalog_version(&snapshot)?;
-    visit_catalog_objects(&snapshot, version, |object| {
-        let mut input = open_file(&generations.join(object.file_name()))?;
-        verify_generation(&object, &mut input)
+    visit_catalog_generations(&snapshot, version, |generation| {
+        let mut input = open_file(&generations.join(generation.file_name()))?;
+        verify_generation(&generation, &mut input)
     })?;
 
-    let mut reference =
-        snapshot.prepare("SELECT EXISTS(SELECT 1 FROM objects WHERE generation = ?1)")?;
+    let mut reference = snapshot.prepare(if version >= PARTS_SCHEMA_VERSION {
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE generation = ?1)
+             OR EXISTS(SELECT 1 FROM multipart_parts WHERE generation = ?1)"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE generation = ?1)"
+    })?;
     let mut report = GcReport::default();
     visit_candidates(&generations, &mut reference, |_, len| {
         report.candidates = report

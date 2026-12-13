@@ -201,7 +201,10 @@ impl BucketGrant {
             "PutObject"
             | "DeleteObject"
             | "CreateMultipartUpload"
+            | "CompleteMultipartUpload"
             | "AbortMultipartUpload"
+            | "UploadPart"
+            | "ListParts"
             | "ListMultipartUploads" => matches!(self.access, Access::ReadWrite),
             _ => false,
         }

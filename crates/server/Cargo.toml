@@ -12,6 +12,7 @@ futures-util = { version = "0.3", default-features = false }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 percent-encoding = "2"
+quick-xml = "0.42"
 s3s = "=0.17.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }

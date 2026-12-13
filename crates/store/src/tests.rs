@@ -1,6 +1,8 @@
 use super::*;
+use std::cell::RefCell;
 use std::io::{Cursor, Seek, SeekFrom};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -8,6 +10,11 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 use crate::listing::{ListEntry, ListObjects};
+
+thread_local! {
+    static AFTER_PART_DIR_SYNC: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static BEFORE_COMPLETE_PUBLISH: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
 
 struct PausedInput {
     started: mpsc::Sender<()>,
@@ -607,6 +614,374 @@ fn multipart_scope_and_node_wide_limit_are_enforced() {
 }
 
 #[test]
+fn multipart_parts_survive_restart_and_replace_in_number_order() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    let id = store
+        .create_multipart_upload("b", "k", "owner", None, None)
+        .unwrap();
+    let last = store
+        .upload_part("b", "k", &id, Some("owner"), MAX_PARTS, b"")
+        .unwrap();
+    let first = store
+        .upload_part("b", "k", &id, Some("owner"), 1, b"old")
+        .unwrap();
+    assert_eq!(last.len, 0);
+    assert_eq!(last.etag, md5::compute(b"").0);
+    assert_eq!(first.etag, md5::compute(b"old").0);
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        store.list_parts("b", "k", &id, Some("owner")).unwrap(),
+        [first, last]
+    );
+    let replacement = store
+        .upload_part("b", "k", &id, Some("owner"), 1, b"replacement")
+        .unwrap();
+    assert_eq!(replacement.etag, md5::compute(b"replacement").0);
+    let parts = store.list_parts("b", "k", &id, None).unwrap();
+    assert_eq!(parts[0], replacement);
+    assert_eq!(parts[1].number, MAX_PARTS);
+    assert_eq!(fs::read_dir(&store.generations).unwrap().count(), 3);
+    assert!(matches!(store.get("b", "k"), Err(Error::NoSuchKey)));
+}
+
+fn interrupt_multipart_write(root: &Path, id: &str, point: &str, action: &str) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::writer_child", "--ignored", "--nocapture"])
+        .env("STRATA_STORE_TEST_ROOT", root)
+        .env("STRATA_STORE_TEST_MODE", "barrier")
+        .env("STRATA_STORE_TEST_UPLOAD_ID", id)
+        .env("STRATA_STORE_TEST_POINT", point)
+        .env("STRATA_STORE_TEST_ACTION", action)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(if action == "exit" { 42 } else { 0 }),
+        "{point}: {output:?}"
+    );
+}
+
+fn pending_replacement(root: &Path) -> (Store, String) {
+    let store = Store::open(root).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "k", &b"published object"[..], None).unwrap();
+    let id = store
+        .create_multipart_upload("b", "k", "owner", None, None)
+        .unwrap();
+    store
+        .upload_part("b", "k", &id, Some("owner"), 1, b"old part")
+        .unwrap();
+    (store, id)
+}
+
+fn complete_replacement(store: &Store, id: &str) -> Result<ObjectMeta, Error> {
+    let part = CompletedPart {
+        number: 1,
+        etag: md5::compute(b"old part").0,
+    };
+    store.complete_multipart_upload("b", "k", id, Some("owner"), &[part])
+}
+
+#[test]
+fn multipart_complete_recovers_object_and_session_together() {
+    for (point, action, committed) in [
+        ("complete.file_sync", "error", false),
+        ("complete.dir_sync", "error", false),
+        ("complete.before_commit", "exit", false),
+        ("complete.after_commit", "exit", true),
+    ] {
+        let dir = tempdir().unwrap();
+        let (store, id) = pending_replacement(dir.path());
+        drop(store);
+        interrupt_multipart_write(dir.path(), &id, point, action);
+        maintenance::gc(dir.path(), true).unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let object = store.get("b", "k").unwrap();
+        if committed {
+            assert_eq!(body(object), b"old part", "{point}");
+            assert!(matches!(
+                complete_replacement(&store, &id),
+                Err(Error::NoSuchUpload)
+            ));
+        } else {
+            assert_eq!(body(object), b"published object", "{point}");
+            complete_replacement(&store, &id).unwrap();
+            assert_eq!(body(store.get("b", "k").unwrap()), b"old part");
+        }
+    }
+}
+
+#[test]
+fn multipart_complete_rechecks_selected_generation_before_commit() {
+    for replacement in [Some(&b"other"[..]), Some(&b"old part"[..]), None] {
+        let dir = tempdir().unwrap();
+        let (store, id) = pending_replacement(dir.path());
+        let store = Rc::new(store);
+        let writer = Rc::clone(&store);
+        let upload_id = id.clone();
+        BEFORE_COMPLETE_PUBLISH.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                assert!(matches!(
+                    complete_replacement(&writer, &upload_id),
+                    Err(Error::CompletionBusy)
+                ));
+                if let Some(bytes) = replacement {
+                    writer
+                        .upload_part("b", "k", &upload_id, None, 1, bytes)
+                        .unwrap();
+                } else {
+                    writer
+                        .abort_multipart_upload("b", "k", &upload_id, None)
+                        .unwrap();
+                }
+            })));
+        });
+        let error = complete_replacement(&store, &id).unwrap_err();
+        if let Some(bytes) = replacement {
+            assert!(matches!(error, Error::InvalidPart));
+            let parts = store.list_parts("b", "k", &id, None).unwrap();
+            assert_eq!(parts[0].etag, md5::compute(bytes).0);
+        } else {
+            assert!(matches!(error, Error::NoSuchUpload));
+        }
+        assert_eq!(body(store.get("b", "k").unwrap()), b"published object");
+    }
+}
+
+#[test]
+fn multipart_replacement_recovers_at_publication_boundaries() {
+    for (point, action, expected) in [
+        ("upload_part.file_sync", "error", &b"old part"[..]),
+        ("upload_part.dir_sync", "error", &b"old part"[..]),
+        ("upload_part.before_commit", "exit", &b"old part"[..]),
+        ("upload_part.after_commit", "exit", &b"replacement part"[..]),
+    ] {
+        let dir = tempdir().unwrap();
+        let (store, id) = pending_replacement(dir.path());
+        drop(store);
+        interrupt_multipart_write(dir.path(), &id, point, action);
+
+        let store = Store::open(dir.path()).unwrap();
+        let parts = store.list_parts("b", "k", &id, Some("owner")).unwrap();
+        assert_eq!(parts.len(), 1, "{point}");
+        assert_eq!(parts[0].number, 1, "{point}");
+        assert_eq!(parts[0].len, expected.len() as u64, "{point}");
+        assert_eq!(parts[0].etag, md5::compute(expected).0, "{point}");
+        drop(store);
+
+        let report = maintenance::gc(dir.path(), true).unwrap();
+        assert_eq!(report.candidates, u64::from(action == "exit"), "{point}");
+        assert_eq!(
+            maintenance::gc(dir.path(), false).unwrap(),
+            maintenance::GcReport::default(),
+            "{point}"
+        );
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.list_parts("b", "k", &id, Some("owner")).unwrap(),
+            parts
+        );
+        assert_eq!(body(store.get("b", "k").unwrap()), b"published object");
+    }
+}
+
+#[test]
+fn multipart_abort_after_part_sync_prevents_publication() {
+    let dir = tempdir().unwrap();
+    let store = Rc::new(Store::open(dir.path()).unwrap());
+    store.create_bucket("b").unwrap();
+    store.put("b", "k", &b"published object"[..], None).unwrap();
+    let id = store
+        .create_multipart_upload("b", "k", "owner", None, None)
+        .unwrap();
+    store
+        .upload_part("b", "k", &id, Some("owner"), 1, b"old part")
+        .unwrap();
+
+    let abort_store = Rc::clone(&store);
+    let abort_id = id.clone();
+    AFTER_PART_DIR_SYNC.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            assert_eq!(fs::read_dir(&abort_store.generations).unwrap().count(), 3);
+            abort_store
+                .abort_multipart_upload("b", "k", &abort_id, Some("owner"))
+                .unwrap();
+        })));
+    });
+    assert!(matches!(
+        store.upload_part("b", "k", &id, Some("owner"), 1, b"replacement part"),
+        Err(Error::NoSuchUpload)
+    ));
+    let count: u64 = store
+        .catalog()
+        .unwrap()
+        .query_row("SELECT count(*) FROM multipart_parts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(fs::read_dir(&store.generations).unwrap().count(), 2);
+    assert_eq!(body(store.get("b", "k").unwrap()), b"published object");
+    drop(store);
+
+    assert_eq!(maintenance::gc(dir.path(), true).unwrap().candidates, 1);
+    assert_eq!(
+        maintenance::gc(dir.path(), false).unwrap(),
+        maintenance::GcReport::default()
+    );
+    let store = Store::open(dir.path()).unwrap();
+    assert!(matches!(
+        store.list_parts("b", "k", &id, Some("owner")),
+        Err(Error::NoSuchUpload)
+    ));
+    assert_eq!(body(store.get("b", "k").unwrap()), b"published object");
+}
+
+#[test]
+fn multipart_parts_require_matching_scope_and_abort_cascades() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    let id = store
+        .create_multipart_upload("b", "k", "owner", None, None)
+        .unwrap();
+    for (bucket, key, upload_id, initiator) in [
+        ("other", "k", id.as_str(), None),
+        ("b", "other", id.as_str(), None),
+        ("b", "k", id.as_str(), Some("other")),
+        ("b", "k", "invalid", None),
+    ] {
+        assert!(matches!(
+            store.upload_part(bucket, key, upload_id, initiator, 1, b"denied"),
+            Err(Error::NoSuchUpload)
+        ));
+        assert!(matches!(
+            store.list_parts(bucket, key, upload_id, initiator),
+            Err(Error::NoSuchUpload)
+        ));
+    }
+    for number in [0, MAX_PARTS + 1] {
+        assert!(matches!(
+            store.upload_part("b", "k", &id, None, number, b"denied"),
+            Err(Error::InvalidPartNumber)
+        ));
+    }
+    assert!(matches!(
+        store.upload_part("b", "k", &id, None, 1, &vec![0; MAX_PART_BYTES + 1]),
+        Err(Error::EntityTooLarge)
+    ));
+    assert_eq!(fs::read_dir(&store.generations).unwrap().count(), 0);
+    store.upload_part("b", "k", &id, None, 1, b"keep").unwrap();
+    assert!(matches!(
+        store.abort_multipart_upload("b", "k", &id, Some("other")),
+        Err(Error::NoSuchUpload)
+    ));
+    assert_eq!(store.list_parts("b", "k", &id, None).unwrap().len(), 1);
+    store.abort_multipart_upload("b", "k", &id, None).unwrap();
+    let count: usize = store
+        .catalog()
+        .unwrap()
+        .query_row("SELECT count(*) FROM multipart_parts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(matches!(
+        store.upload_part("b", "k", &id, None, 1, b"late"),
+        Err(Error::NoSuchUpload)
+    ));
+    assert_eq!(fs::read_dir(&store.generations).unwrap().count(), 1);
+}
+
+#[test]
+fn multipart_commit_serializes_upload_size_and_accounts_for_replacement() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    let id = store
+        .create_multipart_upload("b", "k", "owner", None, None)
+        .unwrap();
+    // Seed size metadata so the admission test needs no 1 GiB of payload.
+    let upload_id = u128::from_str_radix(&id, 16).unwrap().to_be_bytes();
+    {
+        let catalog = store.catalog().unwrap();
+        for number in 1_u16..=64 {
+            let len = MAX_PART_BYTES - usize::from(number == 64);
+            catalog
+                .execute(
+                    "INSERT INTO multipart_parts VALUES (?1, ?2, ?3, ?4, zeroblob(16), 0)",
+                    params![upload_id, number, u128::from(number).to_be_bytes(), len],
+                )
+                .unwrap();
+        }
+    }
+
+    let ready = std::sync::Barrier::new(2);
+    let (a, b) = thread::scope(|scope| {
+        let upload = |number| {
+            ready.wait();
+            store.upload_part("b", "k", &id, None, number, b"x")
+        };
+        let a = scope.spawn(move || upload(65));
+        let b = scope.spawn(move || upload(66));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let winning_part = match (a, b) {
+        (Ok(part), Err(Error::EntityTooLarge)) | (Err(Error::EntityTooLarge), Ok(part)) => part,
+        results => panic!("unexpected concurrent results: {results:?}"),
+    };
+    assert!(matches!(
+        store.upload_part("b", "k", &id, None, winning_part.number, b"xy"),
+        Err(Error::EntityTooLarge)
+    ));
+    let parts = store.list_parts("b", "k", &id, None).unwrap();
+    assert_eq!(parts.last().unwrap(), &winning_part);
+    assert_eq!(
+        store
+            .upload_part("b", "k", &id, None, winning_part.number, b"y")
+            .unwrap()
+            .etag,
+        md5::compute(b"y").0
+    );
+}
+
+#[test]
+fn v5_upgrade_preserves_existing_uploads_with_empty_parts() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    let id = store
+        .create_multipart_upload("b", "k", "owner", None, None)
+        .unwrap();
+    {
+        let catalog = store.catalog().unwrap();
+        catalog
+            .execute("ALTER TABLE objects DROP COLUMN multipart_layout", [])
+            .unwrap();
+        catalog.execute("DROP TABLE multipart_parts", []).unwrap();
+        catalog
+            .pragma_update(None, "user_version", MULTIPART_SCHEMA_VERSION)
+            .unwrap();
+    }
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    assert!(
+        store
+            .list_parts("b", "k", &id, Some("owner"))
+            .unwrap()
+            .is_empty()
+    );
+    store.upload_part("b", "k", &id, None, 1, b"new").unwrap();
+    let version: i32 = store
+        .catalog()
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+}
+
+#[test]
 fn multipart_listing_orders_by_key_then_time_then_id() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();
@@ -1132,6 +1507,14 @@ fn writer_child() {
             let point = std::env::var("STRATA_STORE_TEST_POINT").unwrap();
             let result = if point.starts_with("put.") {
                 store.put("b", "k", &b"new"[..], None).map(|_| ())
+            } else if point.starts_with("complete.") {
+                let id = std::env::var("STRATA_STORE_TEST_UPLOAD_ID").unwrap();
+                complete_replacement(&store, &id).map(|_| ())
+            } else if point.starts_with("upload_part.") {
+                let id = std::env::var("STRATA_STORE_TEST_UPLOAD_ID").unwrap();
+                store
+                    .upload_part("b", "k", &id, Some("owner"), 1, b"replacement part")
+                    .map(|_| ())
             } else if point.starts_with("delete_bucket.") {
                 store.delete_bucket("b")
             } else {
@@ -1173,6 +1556,16 @@ fn writer_child() {
 }
 
 pub(super) fn at_boundary(point: &str) -> io::Result<()> {
+    if point == "complete.before_publish"
+        && let Some(hook) = BEFORE_COMPLETE_PUBLISH.with(RefCell::take)
+    {
+        hook();
+    }
+    if point == "upload_part.after_dir_sync"
+        && let Some(hook) = AFTER_PART_DIR_SYNC.with(RefCell::take)
+    {
+        hook();
+    }
     if std::env::var("STRATA_STORE_TEST_POINT").as_deref() == Ok(point) {
         if std::env::var("STRATA_STORE_TEST_ACTION").as_deref() == Ok("exit") {
             std::process::exit(42);
@@ -1226,14 +1619,55 @@ fn sqlite_full_does_not_publish_a_partial_catalog_entry() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires STRATA_TEST_TMPFS pointing to a dedicated 8 MiB Linux tmpfs"]
-fn tmpfs_failed_overwrite_leaves_room_for_delete() {
+fn small_volume() -> tempfile::TempDir {
     let mount = PathBuf::from(std::env::var_os("STRATA_TEST_TMPFS").unwrap());
     assert_eq!(rustix::fs::statfs(&mount).unwrap().f_type, 0x0102_1994);
     let stats = rustix::fs::statvfs(&mount).unwrap();
     assert_eq!(stats.f_blocks * stats.f_frsize, 8 * 1024 * 1024);
-    let dir = tempfile::tempdir_in(mount).unwrap();
+    tempfile::tempdir_in(mount).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires STRATA_TEST_TMPFS pointing to a dedicated 8 MiB Linux tmpfs"]
+fn tmpfs_multipart_complete_can_retry_after_gc() {
+    let dir = small_volume();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    store.put("b", "k", &b"old"[..], None).unwrap();
+    let id = store
+        .create_multipart_upload("b", "k", "owner", None, None)
+        .unwrap();
+    // Two 2.5 MiB generations fit. Publishing a third would consume the reserve.
+    let mut noise = vec![0; 5 * 512 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    store.upload_part("b", "k", &id, None, 1, &noise).unwrap();
+    noise[0] ^= 1;
+    let part = store.upload_part("b", "k", &id, None, 1, &noise).unwrap();
+    let selection = [CompletedPart {
+        number: 1,
+        etag: part.etag,
+    }];
+    assert!(matches!(
+        store.complete_multipart_upload("b", "k", &id, None, &selection),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::StorageFull
+    ));
+    drop(store);
+    assert_eq!(maintenance::gc(dir.path(), true).unwrap().candidates, 1);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(body(store.get("b", "k").unwrap()), b"old");
+    assert_eq!(store.list_parts("b", "k", &id, None).unwrap(), [part]);
+    store
+        .complete_multipart_upload("b", "k", &id, None, &selection)
+        .unwrap();
+    assert_eq!(body(store.get("b", "k").unwrap()), noise);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires STRATA_TEST_TMPFS pointing to a dedicated 8 MiB Linux tmpfs"]
+fn tmpfs_failed_overwrite_leaves_room_for_delete() {
+    let dir = small_volume();
     let store = Store::open(dir.path()).unwrap();
     store.create_bucket("b").unwrap();
     store.put("b", "k", &b"old"[..], None).unwrap();

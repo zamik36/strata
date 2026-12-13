@@ -7,14 +7,17 @@
 //! `generations/` directory. Do not remove or replace the lock file while
 //! accessing the store. Only one open store may hold the exclusive OS lock.
 //!
-//! Catalog versions 1 through 5 have SQLite application ID `0x53545241` and
+//! Catalog versions 1 through 7 have SQLite application ID `0x53545241` and
 //! matching user versions. `schema.sql` defines v1. V2 adds optional HTTP
 //! Content-Encoding metadata to each object. V3 adds `last_modified`, a
 //! non-null signed integer of whole seconds since the Unix epoch (UTC years
 //! 1601 through 9999). V4 adds a nullable `checksum` BLOB containing a
 //! verified whole-object CRC in big-endian byte order (4 bytes for CRC32 or
 //! 8 bytes for CRC64NVME). V5 adds the `multipart_uploads` table for durable
-//! empty sessions. Bucket names and object keys are exact
+//! sessions. V6 adds `multipart_parts` with one sealed generation per
+//! committed part. V7 adds the nullable `multipart_layout` BLOB for completed
+//! objects, with a raw composite MD5 followed by little-endian u32 lengths
+//! for the selected parts. Bucket names and object keys are exact
 //! UTF-8 bytes stored as BLOBs. Each object row refers to a 16-byte
 //! generation ID. The lowercase hex ID followed by `.gen` is the basename of
 //! a [strata-generation] file. The ETag column stores the raw 16-byte MD5 of
@@ -36,6 +39,8 @@
 //! A failed PUT before commit leaves the old reference intact. A failure
 //! during commit or loss of the response can leave the request outcome unknown.
 //! Subsequent GET calls observe the current catalog reference.
+//! Complete uses the same durable publication sequence and deletes its upload
+//! session and part references in the same transaction that publishes the object.
 //!
 //! Linux uses directory fsync and requires a local filesystem and storage that
 //! honor these sync operations. Windows is for development: file sync and
@@ -59,6 +64,14 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use strata_generation::{Generation, write_sealed_generation};
 use tempfile::{NamedTempFile, TempPath};
 
+// Only the unit-test binary can interrupt a mutation at these boundaries.
+macro_rules! storage_boundary {
+    ($point:literal) => {
+        #[cfg(test)]
+        crate::tests::at_boundary($point)?;
+    };
+}
+
 mod conditional;
 pub mod listing;
 pub mod maintenance;
@@ -67,7 +80,10 @@ mod space;
 
 pub use conditional::{CreateUpload, PutCondition};
 use conditional::{DeleteWatches, PublicationCondition};
-pub use multipart::{MAX_MULTIPART_UPLOADS, MultipartUploadInfo};
+pub use multipart::{
+    CompletedPart, MAX_MULTIPART_UPLOADS, MAX_PART_BYTES, MAX_PARTS, MultipartPart,
+    MultipartUploadInfo,
+};
 
 const APPLICATION_ID: i32 = 0x5354_5241;
 const LEGACY_SCHEMA_VERSION: i32 = 1;
@@ -75,7 +91,9 @@ const CONTENT_ENCODING_SCHEMA_VERSION: i32 = 2;
 const LAST_MODIFIED_SCHEMA_VERSION: i32 = 3;
 const CHECKSUM_SCHEMA_VERSION: i32 = 4;
 const MULTIPART_SCHEMA_VERSION: i32 = 5;
-const SCHEMA_VERSION: i32 = MULTIPART_SCHEMA_VERSION;
+const PARTS_SCHEMA_VERSION: i32 = 6;
+const COMPLETE_SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = COMPLETE_SCHEMA_VERSION;
 const ADD_CONTENT_ENCODING: &str = "ALTER TABLE objects ADD COLUMN content_encoding TEXT";
 // SQLite requires a default when adding a NOT NULL column to an existing table.
 // The migration fills every row and all PUTs set this column explicitly.
@@ -83,12 +101,65 @@ const ADD_LAST_MODIFIED: &str = "ALTER TABLE objects ADD COLUMN last_modified IN
     DEFAULT 0 CHECK (last_modified BETWEEN -11644473600 AND 253402300799)";
 const ADD_CHECKSUM: &str = "ALTER TABLE objects ADD COLUMN checksum BLOB
     CHECK (checksum IS NULL OR (typeof(checksum) = 'blob' AND length(checksum) IN (4, 8)))";
+const ADD_MULTIPART_LAYOUT: &str = "ALTER TABLE objects ADD COLUMN multipart_layout BLOB";
 const LAST_MODIFIED_SECONDS: std::ops::RangeInclusive<i64> = -11_644_473_600..=253_402_300_799;
 const CATALOG_FILE: &str = "catalog.sqlite3";
 const LOCK_FILE: &str = "writer.lock";
 const GENERATIONS_DIR: &str = "generations";
 
 type GenerationId = [u8; 16];
+
+/// A multipart layout starts with the 16 raw bytes of the composite MD5,
+/// followed by the selected plaintext part lengths as little-endian u32s.
+pub(crate) fn object_etag(
+    etag: [u8; 16],
+    layout: Option<&[u8]>,
+    len: u64,
+) -> rusqlite::Result<String> {
+    let Some(layout) = layout else {
+        return Ok(format!("{:x}", md5::Digest(etag)));
+    };
+    let invalid = || {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            Type::Blob,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid multipart object layout",
+            )
+            .into(),
+        )
+    };
+    let (composite, lengths) = layout.split_first_chunk::<16>().ok_or_else(invalid)?;
+    let (lengths, remainder) = lengths.as_chunks::<4>();
+    let count = lengths.len();
+    if !remainder.is_empty()
+        || !(1..=usize::from(MAX_PARTS)).contains(&count)
+        || len > multipart::MAX_UPLOAD_BYTES
+    {
+        return Err(invalid());
+    }
+    let mut total = 0;
+    for (index, bytes) in lengths.iter().enumerate() {
+        let part_len = u32::from_le_bytes(*bytes) as usize;
+        if part_len > MAX_PART_BYTES || (index + 1 < count && part_len < multipart::MIN_PART_BYTES)
+        {
+            return Err(invalid());
+        }
+        total += part_len as u64;
+    }
+    if total != len {
+        return Err(invalid());
+    }
+    Ok(format!("{:x}-{count}", md5::Digest(*composite)))
+}
+
+struct StagedGeneration {
+    file: NamedTempFile,
+    id: GenerationId,
+    len: u64,
+    etag: md5::Digest,
+}
 
 fn generation_file_name(id: GenerationId) -> String {
     format!("{:032x}.gen", u128::from_be_bytes(id))
@@ -115,14 +186,6 @@ impl Drop for WriterLock {
     }
 }
 
-// Only the unit-test binary can interrupt a mutation at these boundaries.
-macro_rules! storage_boundary {
-    ($point:literal) => {
-        #[cfg(test)]
-        tests::at_boundary($point)?;
-    };
-}
-
 /// Errors from the catalog, generation files, or named objects.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -131,6 +194,12 @@ pub enum Error {
     NoSuchKey,
     NoSuchUpload,
     TooManyUploads,
+    InvalidPartNumber,
+    InvalidPart,
+    InvalidPartOrder,
+    EntityTooSmall,
+    CompletionBusy,
+    EntityTooLarge,
     BucketAlreadyExists,
     BucketNotEmpty,
     BucketUploadInProgress,
@@ -151,6 +220,12 @@ impl fmt::Display for Error {
             Self::NoSuchKey => f.write_str("object key does not exist"),
             Self::NoSuchUpload => f.write_str("multipart upload does not exist"),
             Self::TooManyUploads => f.write_str("active multipart upload limit reached"),
+            Self::InvalidPartNumber => f.write_str("part number is outside the supported range"),
+            Self::InvalidPart => f.write_str("selected multipart part is missing or changed"),
+            Self::InvalidPartOrder => f.write_str("selected part numbers must increase"),
+            Self::EntityTooSmall => f.write_str("a nonfinal multipart part is smaller than 5 MiB"),
+            Self::CompletionBusy => f.write_str("another multipart completion is in progress"),
+            Self::EntityTooLarge => f.write_str("multipart size exceeds the supported limit"),
             Self::BucketAlreadyExists => f.write_str("bucket already exists"),
             Self::BucketNotEmpty => f.write_str("bucket contains objects or multipart uploads"),
             Self::BucketUploadInProgress => f.write_str("bucket has an active upload; retry later"),
@@ -196,7 +271,7 @@ impl From<rusqlite::Error> for Error {
 #[derive(Clone, Debug)]
 pub struct ObjectMeta {
     pub len: u64,
-    /// Lowercase MD5 hex without quotes.
+    /// Unquoted lowercase MD5 hex, with a `-N` part-count suffix for multipart objects.
     pub etag: String,
     pub content_type: Option<String>,
 }
@@ -268,6 +343,7 @@ pub struct Store {
     active_uploads: Arc<ActiveUploads>,
     delete_watches: Arc<DeleteWatches>,
     legacy_verify: Mutex<()>,
+    completion: Mutex<()>,
     // Drop the SQLite connection before releasing the process lock.
     _writer_lock: WriterLock,
 }
@@ -377,6 +453,7 @@ impl Store {
             active_uploads: Arc::default(),
             delete_watches: Arc::default(),
             legacy_verify: Mutex::new(()),
+            completion: Mutex::new(()),
             _writer_lock: writer_lock,
         })
     }
@@ -522,21 +599,12 @@ impl Store {
             validate_content_encoding(value.as_bytes())?;
         }
         let bucket = put.active.bucket.as_ref();
-        let mut file = self.space.with_metadata(&self.generations, || {
-            tempfile::Builder::new()
-                .prefix(".put-")
-                .rand_bytes(6)
-                .tempfile_in(&self.generations)
-        })?;
-        let mut input = HashingReader {
-            input,
-            context: md5::Context::new(),
-        };
-        let (len, id) = write_sealed_generation(
-            &mut input,
-            self.space.writer(&self.generations, file.as_file_mut()),
-        )?;
-        let etag = input.context.finalize();
+        let StagedGeneration {
+            file,
+            id,
+            len,
+            etag,
+        } = self.stage_generation(input)?;
         storage_boundary!("put.file_sync");
         file.as_file().sync_all()?;
 
@@ -548,7 +616,7 @@ impl Store {
              ON CONFLICT(bucket, key) DO UPDATE SET generation = excluded.generation,
                  len = excluded.len, etag = excluded.etag, content_type = excluded.content_type,
                  content_encoding = excluded.content_encoding, last_modified = excluded.last_modified,
-                 checksum = excluded.checksum",
+                 checksum = excluded.checksum, multipart_layout = NULL",
                 params![
                     bucket.as_bytes(),
                     key.as_bytes(),
@@ -594,18 +662,32 @@ impl Store {
 
     /// Opens the currently published generation.
     pub fn get(&self, bucket: &str, key: &str) -> Result<ObjectReader, Error> {
-        let (id, len, etag, content_type, content_encoding, last_modified, checksum) = {
+        let (
+            id,
+            len,
+            legacy_md5,
+            client_etag,
+            content_type,
+            content_encoding,
+            last_modified,
+            checksum,
+        ) = {
             let catalog = self.catalog()?;
             let object = catalog
                 .query_row(
-                    "SELECT generation, len, etag, content_type, content_encoding, last_modified, checksum FROM objects
+                    "SELECT generation, len, etag, content_type, content_encoding, last_modified,
+                            checksum, multipart_layout FROM objects
                      WHERE bucket = ?1 AND key = ?2",
                     params![bucket.as_bytes(), key.as_bytes()],
                     |row| {
+                        let len = row.get(1)?;
+                        let etag = row.get(2)?;
+                        let layout = row.get_ref(7)?.as_blob_or_null()?;
                         Ok((
                             row.get::<_, GenerationId>(0)?,
-                            row.get::<_, u64>(1)?,
-                            row.get::<_, [u8; 16]>(2)?,
+                            len,
+                            layout.is_none().then_some(etag),
+                            object_etag(etag, layout, len)?,
                             row.get::<_, Option<String>>(3)?,
                             catalog_content_encoding(row, 4)?.map(str::to_owned),
                             catalog_last_modified(row, 5)?,
@@ -641,6 +723,12 @@ impl Store {
                 .into());
             }
             None => {
+                let expected = legacy_md5.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "multipart generation lacks an ID",
+                    )
+                })?;
                 // Legacy v1 lacks an ordered frame commitment. Verify the whole
                 // plaintext against its catalog ETag before returning any range.
                 let _verify_slot = self
@@ -649,7 +737,7 @@ impl Store {
                     .map_err(|_| io::Error::other("legacy verification mutex is poisoned"))?;
                 let mut digest = md5::Context::new();
                 generation.copy_range(0..len, &mut digest)?;
-                if digest.finalize().0 != etag {
+                if digest.finalize().0 != expected {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "legacy generation ETag differs from catalog",
@@ -661,7 +749,7 @@ impl Store {
         }
         let meta = ObjectMeta {
             len,
-            etag: format!("{:x}", md5::Digest(etag)),
+            etag: client_etag,
             content_type,
         };
         Ok(ObjectReader {
@@ -698,6 +786,29 @@ impl Store {
 
     fn generation_path(&self, id: GenerationId) -> PathBuf {
         self.generations.join(generation_file_name(id))
+    }
+
+    fn stage_generation(&self, input: impl Read) -> Result<StagedGeneration, Error> {
+        let mut file = self.space.with_metadata(&self.generations, || {
+            tempfile::Builder::new()
+                .prefix(".put-")
+                .rand_bytes(6)
+                .tempfile_in(&self.generations)
+        })?;
+        let mut input = HashingReader {
+            input,
+            context: md5::Context::new(),
+        };
+        let (len, id) = write_sealed_generation(
+            &mut input,
+            self.space.writer(&self.generations, file.as_file_mut()),
+        )?;
+        Ok(StagedGeneration {
+            file,
+            id,
+            len,
+            etag: input.context.finalize(),
+        })
     }
 
     fn persist_generation(&self, file: NamedTempFile, id: GenerationId) -> Result<PathBuf, Error> {
@@ -860,6 +971,9 @@ fn open_catalog(root: &Path, generations: &Path) -> Result<Connection, Error> {
             if version >= MULTIPART_SCHEMA_VERSION {
                 multipart::check_catalog_uploads(&catalog)?;
             }
+            if version >= PARTS_SCHEMA_VERSION {
+                multipart::check_catalog_parts(&catalog)?;
+            }
             false
         }
         (0, 0) => {
@@ -931,6 +1045,12 @@ fn upgrade_catalog(
     }
     if version < MULTIPART_SCHEMA_VERSION {
         transaction.execute_batch(multipart::SCHEMA)?;
+    }
+    if version < PARTS_SCHEMA_VERSION {
+        transaction.execute_batch(multipart::PARTS_SCHEMA)?;
+    }
+    if version < COMPLETE_SCHEMA_VERSION {
+        transaction.execute(ADD_MULTIPART_LAYOUT, [])?;
     }
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())

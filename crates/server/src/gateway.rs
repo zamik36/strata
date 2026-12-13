@@ -2,6 +2,7 @@
 //! Complete PUT bodies are verified before publication. Downloads keep
 //! one immutable generation open and read it only as the client consumes it.
 
+use std::fmt::Write as _;
 use std::ops::Range as ByteRange;
 use std::sync::Arc;
 
@@ -26,8 +27,9 @@ use s3s::dto::{
     DeleteObjectOutput, ETag, ETagCondition, EncodingType, GetObjectInput, GetObjectOutput,
     HeadBucketInput, HeadBucketOutput, HeadObjectInput, HeadObjectOutput, ListBucketsInput,
     ListBucketsOutput, ListMultipartUploadsInput, ListMultipartUploadsOutput, ListObjectsV2Input,
-    ListObjectsV2Output, MultipartUpload, Object, ObjectStorageClass, Owner, PutObjectInput,
-    PutObjectOutput, Range, StreamingBlob,
+    ListObjectsV2Output, ListPartsInput, ListPartsOutput, MultipartUpload, Object,
+    ObjectStorageClass, Owner, Part, PutObjectInput, PutObjectOutput, Range, StreamingBlob,
+    UploadPartInput, UploadPartOutput,
 };
 use s3s::header::{
     X_AMZ_CHECKSUM_CRC32, X_AMZ_CHECKSUM_CRC64NVME, X_AMZ_CHECKSUM_MODE, X_AMZ_CONTENT_SHA256,
@@ -46,13 +48,18 @@ use strata_store::listing::{
     MAX_BUCKETS_PER_PAGE, MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
 };
 use strata_store::{
-    Error as StoreError, MAX_MULTIPART_UPLOADS, ObjectChecksum, ObjectReader, PutCondition, Store,
-    validate_content_encoding,
+    Error as StoreError, MAX_MULTIPART_UPLOADS, MAX_PART_BYTES, MAX_PARTS, ObjectChecksum,
+    ObjectReader, PutCondition, Store, validate_content_encoding,
 };
 
 use crate::ConnectionSlot;
 use crate::access::BucketKeys;
 use crate::trailer::{Algorithm, TrailerUpload};
+
+mod complete;
+
+use complete::MAX_COMPLETE_BYTES;
+pub(crate) use complete::{COMPLETE_MULTIPART_UPLOAD, completion_body_length};
 
 pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: u64 = 256 * 1024;
@@ -68,11 +75,14 @@ pub(crate) fn service(store: Store, auth: SimpleAuth, keys: BucketKeys) -> S3Ser
     config.sig_v4_allowed_services = vec!["s3".to_owned()];
     config.allow_presigned_url = false;
     config.allow_post_signature = false;
+    config.custom_route_max_body_size = Some(MAX_COMPLETE_BYTES as u64);
     let keys = Arc::new(keys);
-    let mut builder = S3ServiceBuilder::new(Gateway {
+    let gateway = Gateway {
         store: Arc::new(store),
         keys: keys.clone(),
-    });
+    };
+    let mut builder = S3ServiceBuilder::new(gateway.clone());
+    builder.set_route(complete::CompleteRoute(gateway));
     builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(config))));
     builder.set_auth(auth);
     builder.set_access(LocalProfile(keys));
@@ -115,6 +125,7 @@ impl S3Access for LocalProfile {
                 &["range", "if-match", "if-none-match", "x-amz-checksum-mode"]
             }
             "CreateMultipartUpload" => &["content-type", "content-encoding"],
+            "UploadPart" => &["content-md5"],
             "CreateBucket"
             | "HeadBucket"
             | "DeleteBucket"
@@ -122,6 +133,7 @@ impl S3Access for LocalProfile {
             | "ListBuckets"
             | "ListObjectsV2"
             | "AbortMultipartUpload"
+            | "ListParts"
             | "ListMultipartUploads" => &[],
             _ => return Err(S3ErrorCode::NotImplemented.into()),
         };
@@ -132,7 +144,11 @@ impl S3Access for LocalProfile {
             check_list_buckets_query(query)?;
         } else if matches!(
             operation,
-            "CreateMultipartUpload" | "AbortMultipartUpload" | "ListMultipartUploads"
+            "CreateMultipartUpload"
+                | "AbortMultipartUpload"
+                | "ListMultipartUploads"
+                | "UploadPart"
+                | "ListParts"
         ) {
             check_multipart_query(query, operation)?;
         } else if !query.is_empty() && query.strip_prefix("x-id=") != Some(operation) {
@@ -140,41 +156,7 @@ impl S3Access for LocalProfile {
         }
 
         let headers = cx.headers();
-        for name in headers.keys() {
-            let supported = matches!(
-                name.as_str(),
-                "authorization"
-                    | "host"
-                    | "x-amz-date"
-                    | "x-amz-content-sha256"
-                    | "content-length"
-                    | "expect"
-                    | "user-agent"
-                    | "x-amz-user-agent"
-                    | "amz-sdk-invocation-id"
-                    | "amz-sdk-request"
-                    | "accept"
-                    | "accept-encoding"
-                    | "connection"
-            ) || operation_headers.contains(&name.as_str())
-                || (trailer.is_some()
-                    && matches!(
-                        name.as_str(),
-                        "transfer-encoding" | "x-amz-trailer" | "x-amz-decoded-content-length"
-                    ));
-            if !supported {
-                return Err(s3_error!(
-                    NotImplemented,
-                    "Unsupported request header: {name}"
-                ));
-            }
-            if headers.get_all(name).iter().nth(1).is_some() {
-                return Err(s3_error!(
-                    InvalidRequest,
-                    "Duplicate request header: {name}"
-                ));
-            }
-        }
+        check_headers(headers, operation_headers, trailer.is_some())?;
 
         if operation == "PutObject" {
             if trailer.is_none() {
@@ -209,7 +191,7 @@ impl S3Access for LocalProfile {
                     ));
                 }
             }
-        } else {
+        } else if operation != "UploadPart" {
             if operation == "CreateMultipartUpload"
                 && let Some(value) = headers.get(CONTENT_ENCODING)
             {
@@ -269,38 +251,97 @@ impl S3Access for LocalProfile {
             }
         }
         let extensions = cx.extensions_mut();
-        let connection = extensions
-            .get::<ConnectionSlot>()
-            .ok_or(S3ErrorCode::InternalError)?
-            .clone();
-        let key = grant
-            .and_then(|grant| grant.slots.as_ref())
-            .map(|slots| {
-                Arc::clone(slots)
-                    .try_acquire_owned()
-                    .map(Arc::new)
-                    .map_err(|_| S3ErrorCode::SlowDown)
-            })
-            .transpose()?;
-        extensions.insert(OperationSlot {
-            _connection: connection,
-            _key: key,
-        });
+        let slot = operation_slot(extensions, grant)?;
+        extensions.insert(slot);
         Ok(())
     }
 }
 
+fn operation_slot(
+    extensions: &hyper::http::Extensions,
+    grant: Option<&crate::access::BucketGrant>,
+) -> S3Result<OperationSlot> {
+    let connection = extensions
+        .get::<ConnectionSlot>()
+        .ok_or(S3ErrorCode::InternalError)?
+        .clone();
+    let key = grant
+        .and_then(|grant| grant.slots.as_ref())
+        .map(|slots| {
+            Arc::clone(slots)
+                .try_acquire_owned()
+                .map(Arc::new)
+                .map_err(|_| S3ErrorCode::SlowDown)
+        })
+        .transpose()?;
+    Ok(OperationSlot {
+        _connection: connection,
+        _key: key,
+    })
+}
+
+fn check_headers(
+    headers: &hyper::HeaderMap,
+    operation_headers: &[&str],
+    trailer: bool,
+) -> S3Result<()> {
+    for name in headers.keys() {
+        let supported = matches!(
+            name.as_str(),
+            "authorization"
+                | "host"
+                | "x-amz-date"
+                | "x-amz-content-sha256"
+                | "content-length"
+                | "expect"
+                | "user-agent"
+                | "x-amz-user-agent"
+                | "amz-sdk-invocation-id"
+                | "amz-sdk-request"
+                | "accept"
+                | "accept-encoding"
+                | "connection"
+        ) || operation_headers.contains(&name.as_str())
+            || (trailer
+                && matches!(
+                    name.as_str(),
+                    "transfer-encoding" | "x-amz-trailer" | "x-amz-decoded-content-length"
+                ));
+        if !supported {
+            return Err(s3_error!(
+                NotImplemented,
+                "Unsupported request header: {name}"
+            ));
+        }
+        if headers.get_all(name).iter().nth(1).is_some() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "Duplicate request header: {name}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_multipart_query(query: &str, operation: &str) -> S3Result<()> {
+    let listing_uploads = matches!(operation, "CreateMultipartUpload" | "ListMultipartUploads");
     let mut seen_subresource = false;
+    let mut seen_part_number = false;
     let mut seen_x_id = false;
     for pair in query.split('&') {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let seen = match name {
-            "uploads" if operation != "AbortMultipartUpload" && value.is_empty() => {
-                &mut seen_subresource
-            }
-            "uploadId" if operation == "AbortMultipartUpload" && !value.is_empty() => {
-                &mut seen_subresource
+            "uploads" if listing_uploads && value.is_empty() => &mut seen_subresource,
+            "uploadId" if !listing_uploads && !value.is_empty() => &mut seen_subresource,
+            "partNumber" if operation == "UploadPart" => {
+                if !value.bytes().all(|byte| byte.is_ascii_digit())
+                    || !value
+                        .parse::<u16>()
+                        .is_ok_and(|number| (1..=MAX_PARTS).contains(&number))
+                {
+                    return Err(S3ErrorCode::InvalidArgument.into());
+                }
+                &mut seen_part_number
             }
             "x-id" if value == operation => &mut seen_x_id,
             _ => return Err(s3_error!(NotImplemented, "Unsupported query parameters")),
@@ -312,10 +353,17 @@ pub(crate) fn check_multipart_query(query: &str, operation: &str) -> S3Result<()
             ));
         }
     }
-    if !seen_subresource {
+    if !seen_subresource || (operation == "UploadPart" && !seen_part_number) {
         return Err(s3_error!(InvalidArgument, "Missing multipart subresource"));
     }
     Ok(())
+}
+
+pub(crate) fn is_payload_sha256(digest: &[u8]) -> bool {
+    digest.len() == 64
+        && digest
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_quoted_strong_etag(value: &[u8]) -> bool {
@@ -387,6 +435,7 @@ fn check_list_objects_query(query: &str) -> S3Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct Gateway {
     store: Arc<Store>,
     keys: Arc<BucketKeys>,
@@ -579,6 +628,98 @@ impl S3 for Gateway {
         .await
     }
 
+    async fn upload_part(
+        &self,
+        request: S3Request<UploadPartInput>,
+    ) -> S3Result<S3Response<UploadPartOutput>> {
+        let (store, slot) = self.storage(&request)?;
+        let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
+        let scoped = self.keys.grant(&credentials.access_key)?.is_some();
+        let input = request.input;
+        let number = u16::try_from(input.part_number).map_err(|_| S3ErrorCode::InvalidArgument)?;
+        let size = input
+            .content_length
+            .ok_or(S3ErrorCode::MissingContentLength)?;
+        let size = usize::try_from(size).map_err(|_| S3ErrorCode::InvalidRequest)?;
+        if size > MAX_PART_BYTES {
+            return Err(S3ErrorCode::EntityTooLarge.into());
+        }
+        let stream = input.body.ok_or(S3ErrorCode::IncompleteBody)?;
+        let body = read_upload(stream, size, &mut ChecksumHasher::default()).await?;
+        blocking(slot, move || {
+            check_content_md5(input.content_md5.as_deref(), &body)?;
+            let part = store
+                .upload_part(
+                    &input.bucket,
+                    &input.key,
+                    &input.upload_id,
+                    scoped.then_some(credentials.access_key.as_str()),
+                    number,
+                    &body,
+                )
+                .map_err(store_error)?;
+            Ok(S3Response::new(UploadPartOutput {
+                e_tag: Some(part_etag(part.etag)),
+                ..Default::default()
+            }))
+        })
+        .await
+    }
+
+    async fn list_parts(
+        &self,
+        request: S3Request<ListPartsInput>,
+    ) -> S3Result<S3Response<ListPartsOutput>> {
+        let (store, slot) = self.storage(&request)?;
+        let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
+        let scoped = self.keys.grant(&credentials.access_key)?.is_some();
+        let input = request.input;
+        if !is_xml_text(&input.key) {
+            return Err(s3_error!(
+                InvalidArgument,
+                "The key cannot be represented in XML"
+            ));
+        }
+        blocking(slot, move || {
+            let parts = store
+                .list_parts(
+                    &input.bucket,
+                    &input.key,
+                    &input.upload_id,
+                    scoped.then_some(credentials.access_key.as_str()),
+                )
+                .map_err(store_error)?
+                .into_iter()
+                .map(|part| {
+                    Ok(Part {
+                        e_tag: Some(part_etag(part.etag)),
+                        last_modified: Some(part.last_modified.into()),
+                        part_number: Some(i32::from(part.number)),
+                        size: Some(
+                            i64::try_from(part.len).map_err(|_| S3ErrorCode::InternalError)?,
+                        ),
+                        ..Default::default()
+                    })
+                })
+                .collect::<S3Result<Vec<_>>>()?;
+            let escape_cr = input.key.contains('\r');
+            let mut response = S3Response::new(ListPartsOutput {
+                bucket: Some(input.bucket),
+                key: Some(input.key),
+                upload_id: Some(input.upload_id),
+                is_truncated: Some(false),
+                max_parts: Some(i32::from(MAX_PARTS)),
+                parts: Some(parts),
+                ..Default::default()
+            });
+            if escape_cr {
+                response.extensions.insert(EscapeXmlCarriageReturns);
+            }
+            Ok(response)
+        })
+        .await
+    }
+
     async fn put_object(
         &self,
         request: S3Request<PutObjectInput>,
@@ -653,19 +794,7 @@ impl S3 for Gateway {
         };
 
         blocking(slot, move || {
-            if let Some(expected) = input.content_md5 {
-                let mut checksum = ChecksumHasher {
-                    md5: Some(Md5::new()),
-                    ..Default::default()
-                };
-                checksum.update(&body);
-                if checksum.finalize().checksum_md5.as_deref() != Some(expected.as_str()) {
-                    return Err(s3_error!(
-                        BadDigest,
-                        "The Content-MD5 digest does not match the body"
-                    ));
-                }
-            }
+            check_content_md5(input.content_md5.as_deref(), &body)?;
             if !crc_matches {
                 return Err(s3_error!(
                     BadDigest,
@@ -1217,6 +1346,12 @@ fn store_error(error: StoreError) -> S3Error {
         StoreError::NoSuchBucket => S3ErrorCode::NoSuchBucket,
         StoreError::NoSuchKey => S3ErrorCode::NoSuchKey,
         StoreError::NoSuchUpload => S3ErrorCode::NoSuchUpload,
+        StoreError::InvalidPartNumber => S3ErrorCode::InvalidArgument,
+        StoreError::InvalidPart => S3ErrorCode::InvalidPart,
+        StoreError::InvalidPartOrder => S3ErrorCode::InvalidPartOrder,
+        StoreError::EntityTooSmall => S3ErrorCode::EntityTooSmall,
+        StoreError::CompletionBusy => S3ErrorCode::SlowDown,
+        StoreError::EntityTooLarge => S3ErrorCode::EntityTooLarge,
         StoreError::TooManyUploads => S3ErrorCode::SlowDown,
         StoreError::BucketAlreadyExists => S3ErrorCode::BucketAlreadyOwnedByYou,
         StoreError::BucketNotEmpty => S3ErrorCode::BucketNotEmpty,
@@ -1228,6 +1363,31 @@ fn store_error(error: StoreError) -> S3Error {
         _ => S3ErrorCode::InternalError,
     };
     S3Error::with_source(code, Box::new(error))
+}
+
+fn check_content_md5(expected: Option<&str>, body: &[u8]) -> S3Result<()> {
+    if let Some(expected) = expected {
+        let mut checksum = ChecksumHasher {
+            md5: Some(Md5::new()),
+            ..Default::default()
+        };
+        checksum.update(body);
+        if checksum.finalize().checksum_md5.as_deref() != Some(expected) {
+            return Err(s3_error!(
+                BadDigest,
+                "The Content-MD5 digest does not match the body"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn part_etag(digest: [u8; 16]) -> ETag {
+    let mut tag = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut tag, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    ETag::Strong(tag)
 }
 
 fn check_crc_header(value: &HeaderValue, width: usize) -> S3Result<()> {

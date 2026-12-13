@@ -3,16 +3,27 @@
 
 use std::{io, time::SystemTime};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
+use tempfile::TempPath;
 
 use crate::{
-    Error, Store, catalog_content_encoding, last_modified_time,
+    Error, StagedGeneration, Store, catalog_content_encoding, catalog_last_modified,
+    last_modified_time,
     listing::{MAX_BUCKET_BYTES, MAX_KEY_BYTES},
-    require_bucket, unix_seconds, validate_content_encoding,
+    require_bucket, sync_dir, unix_seconds, validate_content_encoding,
 };
+
+mod complete;
+pub use complete::CompletedPart;
 
 /// Maximum number of active multipart uploads on a node.
 pub const MAX_MULTIPART_UPLOADS: usize = 32;
+/// Largest accepted part number in a multipart upload.
+pub const MAX_PARTS: u16 = 128;
+/// Maximum plaintext length of one multipart part.
+pub const MAX_PART_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+pub(super) const MIN_PART_BYTES: usize = 5 * 1024 * 1024;
 const MAX_INITIATOR_BYTES: usize = 1024;
 const MAX_CONTENT_TYPE_BYTES: usize = 8192;
 
@@ -26,6 +37,29 @@ CREATE TABLE multipart_uploads (
     content_type TEXT,
     content_encoding TEXT
 ) STRICT, WITHOUT ROWID;";
+
+// Keep the SQL bounds in sync with MAX_PARTS, MAX_PART_BYTES and
+// LAST_MODIFIED_SECONDS. The primary key also bounds the parts per upload.
+pub(super) const PARTS_SCHEMA: &str = "
+CREATE TABLE multipart_parts (
+    upload_id BLOB NOT NULL REFERENCES multipart_uploads(upload_id) ON DELETE CASCADE,
+    part_number INTEGER NOT NULL CHECK (part_number BETWEEN 1 AND 128),
+    generation BLOB NOT NULL UNIQUE CHECK (length(generation) = 16),
+    len INTEGER NOT NULL CHECK (len BETWEEN 0 AND 16777216),
+    etag BLOB NOT NULL CHECK (length(etag) = 16),
+    last_modified INTEGER NOT NULL CHECK (last_modified BETWEEN -11644473600 AND 253402300799),
+    PRIMARY KEY (upload_id, part_number)
+) STRICT, WITHOUT ROWID;";
+
+/// One committed part. Its ETag is the raw MD5 of its plaintext and its
+/// last-modified time has whole-second precision.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MultipartPart {
+    pub number: u16,
+    pub len: u64,
+    pub etag: [u8; 16],
+    pub last_modified: SystemTime,
+}
 
 /// One active multipart session. The ID is 32 lowercase hexadecimal digits
 /// encoding 16 random bytes, and the timestamp has whole-second precision.
@@ -90,8 +124,9 @@ impl Store {
         Ok(display_id(id))
     }
 
-    /// Removes a matching session. An operator can pass `None` to skip the
-    /// initiator check. A missing session or a mismatch returns NoSuchUpload.
+    /// Removes a matching session and its catalog references to parts. An
+    /// operator can pass `None` to skip the initiator check. A missing session
+    /// or a mismatch returns NoSuchUpload.
     pub fn abort_multipart_upload(
         &self,
         bucket: &str,
@@ -110,6 +145,101 @@ impl Store {
             return Err(Error::NoSuchUpload);
         }
         Ok(())
+    }
+
+    /// Publishes a part or replaces the current part of the same number. An
+    /// operator can pass `None` to skip the initiator check. The session and
+    /// size limit are checked again in the publication transaction.
+    pub fn upload_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+        initiator: Option<&str>,
+        number: u16,
+        body: &[u8],
+    ) -> Result<MultipartPart, Error> {
+        if !(1..=MAX_PARTS).contains(&number) {
+            return Err(Error::InvalidPartNumber);
+        }
+        if body.len() > MAX_PART_BYTES {
+            return Err(Error::EntityTooLarge);
+        }
+        let upload_id = parse_id(id).ok_or(Error::NoSuchUpload)?;
+        {
+            let catalog = self.catalog()?;
+            require_upload(&catalog, bucket, key, upload_id, initiator)?;
+            check_upload_size(&catalog, upload_id, number, body.len() as u64)?;
+        }
+
+        let StagedGeneration {
+            file,
+            id: generation,
+            len,
+            etag,
+        } = self.stage_generation(body)?;
+        storage_boundary!("upload_part.file_sync");
+        file.as_file().sync_all()?;
+        let path = self.persist_generation(file, generation)?;
+        let mut unpublished = TempPath::try_from_path(path)?;
+        storage_boundary!("upload_part.dir_sync");
+        sync_dir(&self.generations)?;
+        storage_boundary!("upload_part.after_dir_sync");
+
+        let mut catalog = self.catalog()?;
+        let transaction = catalog.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_upload(&transaction, bucket, key, upload_id, initiator)?;
+        check_upload_size(&transaction, upload_id, number, len)?;
+        let seconds = unix_seconds(SystemTime::now())?;
+        let part = MultipartPart {
+            number,
+            len,
+            etag: etag.0,
+            last_modified: last_modified_time(seconds)?,
+        };
+        transaction.execute(
+            "INSERT INTO multipart_parts
+                 (upload_id, part_number, generation, len, etag, last_modified)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(upload_id, part_number) DO UPDATE SET
+                 generation = excluded.generation, len = excluded.len,
+                 etag = excluded.etag, last_modified = excluded.last_modified",
+            params![upload_id, number, generation, len, etag.0, seconds],
+        )?;
+        // A commit error can be ambiguous. GC reconciles retained files with the catalog.
+        unpublished.disable_cleanup(true);
+        storage_boundary!("upload_part.before_commit");
+        transaction.commit()?;
+        storage_boundary!("upload_part.after_commit");
+        Ok(part)
+    }
+
+    /// Lists the committed parts in ascending part-number order. An operator
+    /// can pass `None` to skip the initiator check.
+    pub fn list_parts(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+        initiator: Option<&str>,
+    ) -> Result<Vec<MultipartPart>, Error> {
+        let upload_id = parse_id(id).ok_or(Error::NoSuchUpload)?;
+        let catalog = self.catalog()?;
+        require_upload(&catalog, bucket, key, upload_id, initiator)?;
+        let mut query = catalog.prepare(
+            "SELECT part_number, len, etag, last_modified FROM multipart_parts
+             WHERE upload_id = ?1 ORDER BY part_number",
+        )?;
+        Ok(query
+            .query_map([upload_id], |row| {
+                Ok(MultipartPart {
+                    number: row.get(0)?,
+                    len: row.get(1)?,
+                    etag: row.get(2)?,
+                    last_modified: catalog_last_modified(row, 3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?)
     }
 
     /// Lists active sessions ordered by key bytes, initiation time, and
@@ -137,6 +267,86 @@ impl Store {
         }
         Ok(uploads)
     }
+}
+
+fn require_upload(
+    catalog: &Connection,
+    bucket: &str,
+    key: &str,
+    id: [u8; 16],
+    initiator: Option<&str>,
+) -> Result<(), Error> {
+    let exists: bool = catalog.query_row(
+        "SELECT EXISTS(SELECT 1 FROM multipart_uploads
+         WHERE upload_id = ?1 AND bucket = ?2 AND key = ?3
+         AND (?4 IS NULL OR initiator = ?4))",
+        params![id, bucket.as_bytes(), key.as_bytes(), initiator],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(Error::NoSuchUpload);
+    }
+    Ok(())
+}
+
+fn check_upload_size(
+    catalog: &Connection,
+    upload_id: [u8; 16],
+    number: u16,
+    len: u64,
+) -> Result<(), Error> {
+    let other_bytes: u64 = catalog.query_row(
+        "SELECT COALESCE(SUM(len), 0) FROM multipart_parts
+         WHERE upload_id = ?1 AND part_number != ?2",
+        params![upload_id, number],
+        |row| row.get(0),
+    )?;
+    if other_bytes + len > MAX_UPLOAD_BYTES {
+        return Err(Error::EntityTooLarge);
+    }
+    Ok(())
+}
+
+pub(super) fn check_catalog_parts(catalog: &Connection) -> Result<(), Error> {
+    let mut statement = catalog.prepare(
+        "SELECT p.upload_id, p.part_number, p.generation, p.len, p.etag, p.last_modified,
+                u.upload_id IS NOT NULL, o.generation IS NOT NULL
+         FROM multipart_parts p
+         LEFT JOIN multipart_uploads u ON u.upload_id = p.upload_id
+         LEFT JOIN objects o ON o.generation = p.generation
+         ORDER BY p.upload_id, p.part_number",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut previous_upload = None;
+    let mut total_bytes = 0;
+    while let Some(row) = rows.next()? {
+        let upload_id: [u8; 16] = row.get(0)?;
+        let number: u16 = row.get(1)?;
+        let _: [u8; 16] = row.get(2)?;
+        let len: u64 = row.get(3)?;
+        let _: [u8; 16] = row.get(4)?;
+        catalog_last_modified(row, 5)?;
+        if !row.get::<_, bool>(6)? {
+            return Err(invalid_catalog("multipart part refers to a missing upload"));
+        }
+        if row.get::<_, bool>(7)? {
+            return Err(invalid_catalog(
+                "multipart part generation is also an object",
+            ));
+        }
+        if !(1..=MAX_PARTS).contains(&number) || len > MAX_PART_BYTES as u64 {
+            return Err(invalid_catalog("invalid multipart part number or length"));
+        }
+        if previous_upload != Some(upload_id) {
+            previous_upload = Some(upload_id);
+            total_bytes = 0;
+        }
+        total_bytes += len;
+        if total_bytes > MAX_UPLOAD_BYTES {
+            return Err(invalid_catalog("multipart upload exceeds the size limit"));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn check_catalog_uploads(catalog: &Connection) -> Result<(), Error> {
