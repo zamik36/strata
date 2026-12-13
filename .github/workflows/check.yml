@@ -27,18 +27,37 @@ jobs:
           cargo +stable test --locked -p strata-store --lib tmpfs -- --ignored --test-threads=1
       - run: cargo +stable run --release --locked --example profile -- README.md
       - run: python tools/profile_corpus.py target/release/examples/profile${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: cargo +stable build --locked --bin strata-server --bin strata-admin -p strata-server -p strata-store
-      - run: python -m pip install boto3==1.36.0 botocore==1.36.0 s3transfer==0.11.3
-      - run: python tools/s3_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }} --admin target/debug/strata-admin${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: python tools/s3_listing_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: python tools/s3_conditions_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: python tools/s3_access_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: python tools/s3_multipart_sessions_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }} target/debug/strata-admin${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: python tools/s3_metrics_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: python tools/s3_request_id_smoke.py --server target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
-      - name: Verify native HTTPS with a temporary CA
+      - name: Build and verify the Linux release archive
+        if: runner.os == 'Linux'
         shell: bash
-        run: python tools/s3_tls_smoke.py target/debug/strata-server${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          cargo +stable build --release --locked --bin strata-server --bin strata-admin -p strata-server -p strata-store
+          package_dir="$(mktemp -d "$RUNNER_TEMP/strata-release.XXXXXX")"
+          tar -czf "$package_dir/strata.tar.gz" -C target/release strata-server strata-admin
+          cd "$package_dir"
+          sha256sum strata.tar.gz > strata.tar.gz.sha256
+          sha256sum --check strata.tar.gz.sha256
+          mkdir bin
+          tar -xzf strata.tar.gz -C bin
+          printf 'STRATA_SERVER=%s/bin/strata-server\nSTRATA_ADMIN=%s/bin/strata-admin\n' "$package_dir" "$package_dir" >> "$GITHUB_ENV"
+      - name: Build Windows debug binaries
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo +stable build --locked --bin strata-server --bin strata-admin -p strata-server -p strata-store
+          printf '%s\n' 'STRATA_SERVER=target/debug/strata-server.exe' 'STRATA_ADMIN=target/debug/strata-admin.exe' >> "$GITHUB_ENV"
+      - run: python -m pip install boto3==1.36.0 botocore==1.36.0 s3transfer==0.11.3
+      - name: Run S3 smoke tests
+        shell: bash
+        run: |
+          python tools/s3_smoke.py "$STRATA_SERVER" --admin "$STRATA_ADMIN"
+          python tools/s3_listing_smoke.py "$STRATA_SERVER"
+          python tools/s3_conditions_smoke.py "$STRATA_SERVER"
+          python tools/s3_access_smoke.py "$STRATA_SERVER"
+          python tools/s3_multipart_sessions_smoke.py "$STRATA_SERVER" "$STRATA_ADMIN"
+          python tools/s3_metrics_smoke.py "$STRATA_SERVER"
+          python tools/s3_request_id_smoke.py --server "$STRATA_SERVER"
+          python tools/s3_tls_smoke.py "$STRATA_SERVER"
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 20
