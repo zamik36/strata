@@ -21,6 +21,7 @@ from contextlib import closing
 from http.client import HTTPConnection
 from urllib.parse import quote, urlsplit
 from xml.etree import ElementTree
+from zlib import crc32
 
 import boto3
 import botocore
@@ -105,8 +106,11 @@ def check_unsupported_options(admin, session):
         {"UploadIdMarker": session["UploadId"]}, {"MaxUploads": 1}, {"EncodingType": "url"},
     ):
         expect_error(lambda: admin.list_multipart_uploads(**OWN, **option), {501}, "NotImplemented")
-    for option in ({"Metadata": {"unsupported": "value"}}, {"ChecksumAlgorithm": "CRC32"}):
+    for option in ({"Metadata": {"unsupported": "value"}}, {"ChecksumAlgorithm": "SHA1"}):
         expect_error(lambda: admin.create_multipart_upload(**OBJECT, **option), {501}, "NotImplemented")
+    for algorithm, kind in (("CRC32", "FULL_OBJECT"), ("CRC64NVME", "COMPOSITE")):
+        expect_error(lambda: admin.create_multipart_upload(
+            **OBJECT, ChecksumAlgorithm=algorithm, ChecksumType=kind), {400}, "InvalidRequest")
 
 
 def selection(number, body):
@@ -162,8 +166,75 @@ def check_completion_wire(endpoint, credentials, session):
     reject(b'<?xml version="1.0" junk="ignored"?>' + xml, "MalformedXML")
     reject(b'<?xml version="1.0" encoding="UTF-8" encoding="UTF-16"?>' + xml, "MalformedXML")
     reject(xml.replace(b'"', b""), "InvalidPart")
-    reject(xml.replace(b"</Part>", b"<ChecksumCRC32>AAAAAA==</ChecksumCRC32></Part>"), "MalformedXML")
+    crc = b"<ChecksumCRC32>AAAAAA==</ChecksumCRC32>"
+    reject(xml.replace(b"</Part>", crc + b"</Part>"), "InvalidPart")
+    reject(xml.replace(b"</Part>", crc * 2 + b"</Part>"), "MalformedXML")
+    reject(xml.replace(b"</Part>", crc.replace(b"AAAAAA", b"AAAAAB") + b"</Part>"), "BadDigest")
     reject(xml.ljust(64 * 1024 + 1), "EntityTooLarge")
+
+
+def start_crc_uploads(client):
+    # Known check values for b"123456789", with no optional AWS CRT dependency.
+    client.create_bucket(**OTHER)
+    sessions = []
+    for algorithm, kind, value in (("CRC32", "COMPOSITE", "y/Q5Jg=="),
+                                   ("CRC64NVME", "FULL_OBJECT", "rosUhgp5mIg=")):
+        obj = {**OTHER, "Key": algorithm}
+        client.put_object(**obj, Body=b"old")
+        options = {"ChecksumAlgorithm": algorithm, "ChecksumType": kind}
+        created = client.create_multipart_upload(**obj, **options)
+        session = {**obj, "UploadId": created["UploadId"]}
+        for result in (created, client.list_parts(**session)):
+            assert all(result[name] == expected for name, expected in options.items())
+        field = "Checksum" + algorithm
+        part = {**selection(1, b"123456789"), field: value}
+        result = client.upload_part(**session, PartNumber=1, Body=b"123456789", **{field: value})
+        assert result[field] == value and result["ETag"] == part["ETag"]
+        expect_error(lambda: client.upload_part(**session, PartNumber=1, Body=b"changed",
+                                                **{field: value}), {400}, "BadDigest")
+        expect_error(lambda: client.upload_part(**session, PartNumber=1, Body=b"changed"),
+                     {400}, "InvalidPart")
+        bad = base64.b64encode(bytes(len(base64.b64decode(value)))).decode()
+        expect_error(lambda: complete(client, session, [{**part, field: bad}]), {400}, "InvalidPart")
+        expect_error(lambda: complete(client, session, [selection(1, b"123456789")]),
+                     {400}, "InvalidPart")
+        assert read(client, obj)[1] == b"old"
+        sessions.append((session, options, field, part))
+    return sessions
+
+
+def complete_crc_uploads(client, sessions):
+    listed = listing(client, OTHER, [s[0] for s in sessions])
+    completed = []
+    for session, options, field, part in sessions:
+        parts = client.list_parts(**session)
+        entry = listed[session["Key"], session["UploadId"]]
+        for result in (parts, entry):
+            assert all(result[name] == expected for name, expected in options.items())
+        assert len(parts["Parts"]) == 1
+        assert all(parts["Parts"][0][k] == v for k, v in part.items())
+        expected = part[field]
+        if field == "ChecksumCRC32":
+            composite = crc32(base64.b64decode(expected)).to_bytes(4, "big")
+            expected = base64.b64encode(composite).decode() + "-1"
+        result = complete(client, session, [part])
+        assert result[field] == expected and result["ChecksumType"] == options["ChecksumType"]
+        completed.append(({**OTHER, "Key": session["Key"]}, field, expected, options["ChecksumType"]))
+    listing(client, OTHER, [])
+    return completed
+
+
+def check_completed_crc(client, completed):
+    for obj, field, expected, kind in completed:
+        response, payload = read(client, obj, ChecksumMode="ENABLED")
+        assert payload == b"123456789"
+        for result in (response, client.head_object(**obj, ChecksumMode="ENABLED")):
+            assert result[field] == expected and result["ChecksumType"] == kind
+        ranged, span = read(client, obj, Range="bytes=3-5", ChecksumMode="ENABLED")
+        assert span == b"456" and field not in ranged and "ChecksumType" not in ranged
+        client.put_object(**obj, Body=b"new")
+        assert field not in client.head_object(**obj, ChecksumMode="ENABLED")
+        client.delete_object(**obj)
 
 
 def upload_large_object(writer, directory):
@@ -192,11 +263,17 @@ def upload_large_object(writer, directory):
 
 
 def verify_large_object(client, etag, source):
-    head = client.head_object(**OBJECT, IfMatch=etag)
+    head = client.head_object(**OBJECT, IfMatch=etag, ChecksumMode="ENABLED")
     assert head["ETag"] == etag and head["ContentLength"] == source.stat().st_size
     assert head["ContentEncoding"] == "identity" and head["ContentType"] == "application/octet-stream"
-    metadata, payload = read(client, OBJECT)
+    metadata, payload = read(client, OBJECT, ChecksumMode="ENABLED")
     assert metadata["ETag"] == etag and payload == source.read_bytes()
+    part_size = 8 * MIB
+    sums = b"".join(crc32(payload[i:i + part_size]).to_bytes(4, "big")
+                    for i in range(0, len(payload), part_size))
+    expected = base64.b64encode(crc32(sums).to_bytes(4, "big")).decode() + "-3"
+    for result in (head, metadata):
+        assert result["ChecksumCRC32"] == expected and result["ChecksumType"] == "COMPOSITE"
     for offset in (8 * MIB, 16 * MIB):
         response, span = read(client, OBJECT, Range=f"bytes={offset - 7}-{offset + 8}")
         assert response["ETag"] == etag and span == payload[offset - 7:offset + 9]
@@ -248,7 +325,7 @@ def check_part_replacement(admin, writer, peer, reader, outsider, session):
     expect_error(lambda: writer.upload_part(**session, PartNumber=129, Body=b"invalid"),
                  {400}, "InvalidArgument")
     expect_error(lambda: writer.upload_part(**session, PartNumber=2, Body=b"checksum",
-                                           ChecksumAlgorithm="CRC32"), {501}, "NotImplemented")
+                                           ChecksumAlgorithm="CRC32"), {400}, "InvalidPart")
     expect_error(lambda: writer.list_parts(**session, MaxParts=1), {501}, "NotImplemented")
     assert check_parts(writer, session, expected) == entries
     return expected, entries
@@ -422,6 +499,7 @@ def exercise(binary, maintenance, aws, directory):
         check_limit(admin, writer, active)
         all_entries = listing(admin, OWN, active)
         own_entries = listing(writer, OWN, [own_session, unpublished])
+        crc_sessions = start_crc_uploads(admin)
         assert object_state(admin) == baseline
 
     check_stored_metadata(root, own_session)
@@ -437,6 +515,7 @@ def exercise(binary, maintenance, aws, directory):
     check_stored_metadata(restored, own_session)
 
     with running_server(binary, restored, port, env, *options):
+        completed_crc = complete_crc_uploads(admin, crc_sessions)
         assert listing(admin, OWN, active) == all_entries
         assert listing(writer, OWN, [own_session, unpublished]) == own_entries
         assert object_state(admin) == baseline
@@ -462,7 +541,7 @@ def exercise(binary, maintenance, aws, directory):
         assert restored_meta["ContentType"] == "text/plain" and restored_body == b"restored"
         listing(writer, OWN, [])
         listing(admin, OWN, [])
-        etag, source = upload_large_object(writer, directory)
+        etag, source = upload_large_object(default_writer, directory)
         verify_large_object(admin, etag, source)
         listing(admin, OWN, [])
 
@@ -471,6 +550,8 @@ def exercise(binary, maintenance, aws, directory):
     subprocess.run([maintenance, "export", restored, final_snapshot], check=True, timeout=30)
     subprocess.run([maintenance, "restore", final_snapshot, final_root], check=True, timeout=30)
     with running_server(binary, final_root, port, env, *options):
+        check_completed_crc(admin, completed_crc)
+        admin.delete_bucket(**OTHER)
         verify_large_object(writer, etag, source)
         expect_error(lambda: writer.put_object(**OBJECT, Body=b"denied", IfMatch='"wrong"'),
                      {412}, "PreconditionFailed")

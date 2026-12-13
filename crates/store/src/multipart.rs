@@ -3,12 +3,12 @@
 
 use std::{io, time::SystemTime};
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tempfile::TempPath;
 
 use crate::{
-    Error, StagedGeneration, Store, catalog_content_encoding, catalog_last_modified,
-    last_modified_time,
+    Error, ObjectChecksum, StagedGeneration, Store, catalog_checksum, catalog_content_encoding,
+    catalog_last_modified, last_modified_time,
     listing::{MAX_BUCKET_BYTES, MAX_KEY_BYTES},
     require_bucket, sync_dir, unix_seconds, validate_content_encoding,
 };
@@ -51,6 +51,41 @@ CREATE TABLE multipart_parts (
     PRIMARY KEY (upload_id, part_number)
 ) STRICT, WITHOUT ROWID;";
 
+pub(super) const CHECKSUM_SCHEMA: &str = "
+ALTER TABLE multipart_uploads ADD COLUMN checksum_algorithm INTEGER
+    CHECK (checksum_algorithm IS NULL OR checksum_algorithm IN (32, 64));
+ALTER TABLE multipart_parts ADD COLUMN checksum BLOB
+    CHECK (checksum IS NULL OR (typeof(checksum) = 'blob' AND length(checksum) IN (4, 8)));";
+
+/// Checksum algorithm selected for a multipart session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub enum MultipartAlgorithm {
+    /// Composite CRC32 over the big-endian CRC32 of each selected part.
+    Crc32 = 32,
+    /// Full-object CRC64NVME over the plaintext.
+    Crc64Nvme = 64,
+}
+
+fn checksum_algorithm(checksum: ObjectChecksum) -> MultipartAlgorithm {
+    match checksum {
+        ObjectChecksum::Crc32(_) => MultipartAlgorithm::Crc32,
+        ObjectChecksum::Crc64Nvme(_) => MultipartAlgorithm::Crc64Nvme,
+    }
+}
+
+fn catalog_algorithm(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<MultipartAlgorithm>> {
+    match row.get::<_, Option<i64>>(column)? {
+        None => Ok(None),
+        Some(32) => Ok(Some(MultipartAlgorithm::Crc32)),
+        Some(64) => Ok(Some(MultipartAlgorithm::Crc64Nvme)),
+        Some(value) => Err(rusqlite::Error::IntegralValueOutOfRange(column, value)),
+    }
+}
+
 /// One committed part. Its ETag is the raw MD5 of its plaintext and its
 /// last-modified time has whole-second precision.
 #[derive(Debug, PartialEq, Eq)]
@@ -59,6 +94,8 @@ pub struct MultipartPart {
     pub len: u64,
     pub etag: [u8; 16],
     pub last_modified: SystemTime,
+    /// Verified plaintext CRC supplied at part publication.
+    pub checksum: Option<ObjectChecksum>,
 }
 
 /// One active multipart session. The ID is 32 lowercase hexadecimal digits
@@ -68,6 +105,7 @@ pub struct MultipartUploadInfo {
     pub key: String,
     pub upload_id: String,
     pub initiated: SystemTime,
+    pub algorithm: Option<MultipartAlgorithm>,
 }
 
 impl Store {
@@ -80,6 +118,26 @@ impl Store {
         initiator: &str,
         content_type: Option<&str>,
         content_encoding: Option<&str>,
+    ) -> Result<String, Error> {
+        self.create_multipart_upload_with_checksum(
+            bucket,
+            key,
+            initiator,
+            content_type,
+            content_encoding,
+            None,
+        )
+    }
+
+    /// Commits a session with an optional checksum algorithm for all parts.
+    pub fn create_multipart_upload_with_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        initiator: &str,
+        content_type: Option<&str>,
+        content_encoding: Option<&str>,
+        algorithm: Option<MultipartAlgorithm>,
     ) -> Result<String, Error> {
         validate_metadata(
             bucket,
@@ -108,7 +166,9 @@ impl Store {
         self.space.with_metadata(&self.generations, || {
             Ok(transaction
                 .execute(
-                    "INSERT INTO multipart_uploads VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO multipart_uploads
+                         (upload_id, bucket, key, initiator, initiated, content_type, content_encoding, checksum_algorithm)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         id,
                         bucket.as_bytes(),
@@ -116,7 +176,8 @@ impl Store {
                         initiator,
                         seconds,
                         content_type,
-                        content_encoding
+                        content_encoding,
+                        algorithm.map(|algorithm| algorithm as i64),
                     ],
                 )
                 .and_then(|_| transaction.commit()))
@@ -159,6 +220,22 @@ impl Store {
         number: u16,
         body: &[u8],
     ) -> Result<MultipartPart, Error> {
+        self.upload_part_with_checksum(bucket, key, id, initiator, number, body, None)
+    }
+
+    /// Publishes a part with its caller-verified plaintext checksum. The
+    /// presence and algorithm must match the session.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_part_with_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+        initiator: Option<&str>,
+        number: u16,
+        body: &[u8],
+        checksum: Option<ObjectChecksum>,
+    ) -> Result<MultipartPart, Error> {
         if !(1..=MAX_PARTS).contains(&number) {
             return Err(Error::InvalidPartNumber);
         }
@@ -168,7 +245,10 @@ impl Store {
         let upload_id = parse_id(id).ok_or(Error::NoSuchUpload)?;
         {
             let catalog = self.catalog()?;
-            require_upload(&catalog, bucket, key, upload_id, initiator)?;
+            let algorithm = require_upload(&catalog, bucket, key, upload_id, initiator)?;
+            if algorithm != checksum.map(checksum_algorithm) {
+                return Err(Error::InvalidPart);
+            }
             check_upload_size(&catalog, upload_id, number, body.len() as u64)?;
         }
 
@@ -188,7 +268,10 @@ impl Store {
 
         let mut catalog = self.catalog()?;
         let transaction = catalog.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_upload(&transaction, bucket, key, upload_id, initiator)?;
+        let algorithm = require_upload(&transaction, bucket, key, upload_id, initiator)?;
+        if algorithm != checksum.map(checksum_algorithm) {
+            return Err(Error::InvalidPart);
+        }
         check_upload_size(&transaction, upload_id, number, len)?;
         let seconds = unix_seconds(SystemTime::now())?;
         let part = MultipartPart {
@@ -196,15 +279,16 @@ impl Store {
             len,
             etag: etag.0,
             last_modified: last_modified_time(seconds)?,
+            checksum,
         };
         transaction.execute(
             "INSERT INTO multipart_parts
-                 (upload_id, part_number, generation, len, etag, last_modified)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 (upload_id, part_number, generation, len, etag, last_modified, checksum)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(upload_id, part_number) DO UPDATE SET
                  generation = excluded.generation, len = excluded.len,
-                 etag = excluded.etag, last_modified = excluded.last_modified",
-            params![upload_id, number, generation, len, etag.0, seconds],
+                 etag = excluded.etag, last_modified = excluded.last_modified, checksum = excluded.checksum",
+            params![upload_id, number, generation, len, etag.0, seconds, checksum.as_ref().map(ObjectChecksum::as_bytes)],
         )?;
         // A commit error can be ambiguous. GC reconciles retained files with the catalog.
         unpublished.disable_cleanup(true);
@@ -223,23 +307,38 @@ impl Store {
         id: &str,
         initiator: Option<&str>,
     ) -> Result<Vec<MultipartPart>, Error> {
+        self.list_parts_with_checksum(bucket, key, id, initiator)
+            .map(|(_, parts)| parts)
+    }
+
+    /// Lists the negotiated algorithm and committed parts under the same
+    /// catalog lock, including the algorithm for a session with no parts.
+    pub fn list_parts_with_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+        initiator: Option<&str>,
+    ) -> Result<(Option<MultipartAlgorithm>, Vec<MultipartPart>), Error> {
         let upload_id = parse_id(id).ok_or(Error::NoSuchUpload)?;
         let catalog = self.catalog()?;
-        require_upload(&catalog, bucket, key, upload_id, initiator)?;
+        let algorithm = require_upload(&catalog, bucket, key, upload_id, initiator)?;
         let mut query = catalog.prepare(
-            "SELECT part_number, len, etag, last_modified FROM multipart_parts
+            "SELECT part_number, len, etag, last_modified, checksum FROM multipart_parts
              WHERE upload_id = ?1 ORDER BY part_number",
         )?;
-        Ok(query
+        let parts = query
             .query_map([upload_id], |row| {
                 Ok(MultipartPart {
                     number: row.get(0)?,
                     len: row.get(1)?,
                     etag: row.get(2)?,
                     last_modified: catalog_last_modified(row, 3)?,
+                    checksum: catalog_checksum(row, 4)?,
                 })
             })?
-            .collect::<Result<_, _>>()?)
+            .collect::<Result<_, _>>()?;
+        Ok((algorithm, parts))
     }
 
     /// Lists active sessions ordered by key bytes, initiation time, and
@@ -252,7 +351,7 @@ impl Store {
         let catalog = self.catalog()?;
         require_bucket(&catalog, bucket.as_bytes())?;
         let mut query = catalog.prepare(
-            "SELECT key, upload_id, initiated FROM multipart_uploads
+            "SELECT key, upload_id, initiated, checksum_algorithm FROM multipart_uploads
              WHERE bucket = ?1 AND (?2 IS NULL OR initiator = ?2)
              ORDER BY key, initiated, upload_id",
         )?;
@@ -263,6 +362,7 @@ impl Store {
                 key: db_text(row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?.to_owned(),
                 upload_id: display_id(row.get(1)?),
                 initiated: last_modified_time(row.get(2)?)?,
+                algorithm: catalog_algorithm(row, 3)?,
             });
         }
         Ok(uploads)
@@ -275,18 +375,17 @@ fn require_upload(
     key: &str,
     id: [u8; 16],
     initiator: Option<&str>,
-) -> Result<(), Error> {
-    let exists: bool = catalog.query_row(
-        "SELECT EXISTS(SELECT 1 FROM multipart_uploads
+) -> Result<Option<MultipartAlgorithm>, Error> {
+    catalog
+        .query_row(
+            "SELECT checksum_algorithm FROM multipart_uploads
          WHERE upload_id = ?1 AND bucket = ?2 AND key = ?3
-         AND (?4 IS NULL OR initiator = ?4))",
-        params![id, bucket.as_bytes(), key.as_bytes(), initiator],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        return Err(Error::NoSuchUpload);
-    }
-    Ok(())
+         AND (?4 IS NULL OR initiator = ?4)",
+            params![id, bucket.as_bytes(), key.as_bytes(), initiator],
+            |row| catalog_algorithm(row, 0),
+        )
+        .optional()?
+        .ok_or(Error::NoSuchUpload)
 }
 
 fn check_upload_size(
@@ -344,6 +443,27 @@ pub(super) fn check_catalog_parts(catalog: &Connection) -> Result<(), Error> {
         total_bytes += len;
         if total_bytes > MAX_UPLOAD_BYTES {
             return Err(invalid_catalog("multipart upload exceeds the size limit"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the v8 checksum fields after validating the multipart rows.
+pub(super) fn check_catalog_checksums(catalog: &Connection) -> Result<(), Error> {
+    let mut statement = catalog.prepare(
+        "SELECT u.checksum_algorithm, p.part_number, p.checksum
+         FROM multipart_uploads u
+         LEFT JOIN multipart_parts p ON p.upload_id = u.upload_id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let algorithm = catalog_algorithm(row, 0)?;
+        if row.get::<_, Option<u16>>(1)?.is_some()
+            && catalog_checksum(row, 2)?.map(checksum_algorithm) != algorithm
+        {
+            return Err(invalid_catalog(
+                "multipart part checksum differs from session algorithm",
+            ));
         }
     }
     Ok(())

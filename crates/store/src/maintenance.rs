@@ -1,4 +1,4 @@
-//! Offline snapshot export, restore and garbage collection for catalogs v1–v7.
+//! Offline snapshot export, restore and garbage collection for catalogs v1–v8.
 //!
 //! An input and the destination's parent are local, operator-controlled
 //! directories. Keep the snapshot unchanged during restore. Store writers
@@ -9,17 +9,17 @@
 //! A snapshot directory contains `catalog.sqlite3`, `generations/` and
 //! `manifest`. The catalog is the checkpointed SQLite database. Generation
 //! names and contents use the store's on-disk format. The binary manifest starts
-//! with the ASCII bytes `STS` and the catalog version byte (1 through 7),
+//! with the ASCII bytes `STS` and the catalog version byte (1 through 8),
 //! followed by the catalog's encoded byte length (u64 little-endian) and
 //! 32-byte unkeyed BLAKE3 digest.
 //! Each reachable generation has one record, in ascending byte order of its
 //! 16-byte ID. A record is the ID followed by the encoded byte length and
 //! BLAKE3 digest, in the same format as the catalog entry. The catalog defines
 //! the number of records. The manifest contains no paths.
-//! Export writes v7. When upgrading a private catalog copy it takes publication
+//! Export writes v8. When upgrading a private catalog copy it takes publication
 //! times from generation mtimes for v1/v2 and preserves catalog times for v3.
 //! Restore validates all supported
-//! versions and publishes a v7 catalog without modifying the snapshot. V1 and v2
+//! versions and publishes a v8 catalog without modifying the snapshot. V1 and v2
 //! snapshots store no timestamp. Restore records the observable snapshot
 //! generation mtimes, which may date from the old copy rather than the upload.
 //! V3 and later timestamps are covered by the catalog digest and independent of
@@ -27,7 +27,8 @@
 //! multipart sessions to the catalog without adding any generation records. V6
 //! adds generation records for active multipart parts, ordered together with
 //! the published object generations. V7 stores part boundaries and composite
-//! ETags for completed objects in the catalog.
+//! ETags for completed objects in the catalog. V8 adds active part checksums
+//! and validates completed multipart CRC32 against the stored part boundaries.
 //!
 //! # Publication
 //!
@@ -53,10 +54,11 @@ use crate::{
     ADD_CHECKSUM, ADD_CONTENT_ENCODING, ADD_LAST_MODIFIED, ADD_MULTIPART_LAYOUT, APPLICATION_ID,
     CATALOG_FILE, CHECKSUM_SCHEMA_VERSION, COMPLETE_SCHEMA_VERSION,
     CONTENT_ENCODING_SCHEMA_VERSION, Error, GENERATIONS_DIR, GenerationId,
-    LAST_MODIFIED_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, LOCK_FILE, MULTIPART_SCHEMA_VERSION,
-    ObjectChecksum, PARTS_SCHEMA_VERSION, SCHEMA_VERSION, catalog_checksum,
-    catalog_content_encoding, catalog_last_modified, generation_file_name, multipart, object_etag,
-    space::SpaceBudget, sync_dir,
+    LAST_MODIFIED_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, LOCK_FILE,
+    MULTIPART_CHECKSUM_SCHEMA_VERSION, MULTIPART_SCHEMA_VERSION, ObjectChecksum,
+    PARTS_SCHEMA_VERSION, SCHEMA_VERSION, catalog_checksum, catalog_content_encoding,
+    catalog_last_modified, generation_file_name, multipart, object_etag, space::SpaceBudget,
+    sync_dir,
 };
 
 mod gc;
@@ -69,7 +71,8 @@ const LAST_MODIFIED_MAGIC: [u8; 4] = *b"STS\x03";
 const CHECKSUM_MAGIC: [u8; 4] = *b"STS\x04";
 const MULTIPART_MAGIC: [u8; 4] = *b"STS\x05";
 const PARTS_MAGIC: [u8; 4] = *b"STS\x06";
-const MAGIC: [u8; 4] = *b"STS\x07";
+const COMPLETE_MAGIC: [u8; 4] = *b"STS\x07";
+const MAGIC: [u8; 4] = *b"STS\x08";
 const WAL: &str = "catalog.sqlite3-wal";
 const SHM: &str = "catalog.sqlite3-shm";
 const JOURNAL: &str = "catalog.sqlite3-journal";
@@ -171,7 +174,8 @@ pub fn restore(snapshot: &Path, new_dest: &Path) -> Result<(), Error> {
         CHECKSUM_MAGIC => CHECKSUM_SCHEMA_VERSION,
         MULTIPART_MAGIC => MULTIPART_SCHEMA_VERSION,
         PARTS_MAGIC => PARTS_SCHEMA_VERSION,
-        MAGIC => COMPLETE_SCHEMA_VERSION,
+        COMPLETE_MAGIC => COMPLETE_SCHEMA_VERSION,
+        MAGIC => MULTIPART_CHECKSUM_SCHEMA_VERSION,
         _ => return Err(invalid_data("unsupported snapshot manifest format")),
     };
 
@@ -308,6 +312,9 @@ pub(super) fn check_catalog_schema(catalog: &Connection, version: i32) -> Result
     if version >= COMPLETE_SCHEMA_VERSION {
         reference.execute(ADD_MULTIPART_LAYOUT, [])?;
     }
+    if version >= MULTIPART_CHECKSUM_SCHEMA_VERSION {
+        reference.execute_batch(multipart::CHECKSUM_SCHEMA)?;
+    }
     let mut expected = reference.prepare(SCHEMA)?;
     let mut actual = catalog.prepare(SCHEMA)?;
     let mut expected = expected.query([])?;
@@ -337,6 +344,18 @@ pub(super) fn check_catalog_schema(catalog: &Connection, version: i32) -> Result
     if actual.next()?.is_some() {
         return Err(Error::IncompatibleCatalog);
     }
+    // V7 only wrote CRCs for ordinary PUTs. Promoting a CRC32 on a multipart
+    // row would silently change its meaning from full-object to composite.
+    if version == COMPLETE_SCHEMA_VERSION
+        && catalog.query_row(
+            "SELECT EXISTS(SELECT 1 FROM objects
+             WHERE multipart_layout IS NOT NULL AND checksum IS NOT NULL)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(Error::IncompatibleCatalog);
+    }
     Ok(())
 }
 
@@ -346,6 +365,7 @@ struct CatalogGeneration<'a> {
     len: u64,
     etag: [u8; 16],
     checksum: Option<ObjectChecksum>,
+    composite_crc32: bool,
     multipart_layout: Option<&'a [u8]>,
 }
 
@@ -472,6 +492,9 @@ fn visit_catalog_generations(
     if version >= PARTS_SCHEMA_VERSION {
         multipart::check_catalog_parts(catalog)?;
     }
+    if version >= MULTIPART_CHECKSUM_SCHEMA_VERSION {
+        multipart::check_catalog_checksums(catalog)?;
+    }
     if catalog
         .prepare("PRAGMA main.foreign_key_check")?
         .query([])?
@@ -506,6 +529,11 @@ fn visit_catalog_generations(
                 "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, checksum, multipart_layout FROM objects
                  UNION ALL
                  SELECT NULL, NULL, generation, len, etag, NULL, last_modified, NULL, NULL FROM multipart_parts
+                 ORDER BY generation",
+            MULTIPART_CHECKSUM_SCHEMA_VERSION =>
+                "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, checksum, multipart_layout FROM objects
+                 UNION ALL
+                 SELECT NULL, NULL, generation, len, etag, NULL, last_modified, checksum, NULL FROM multipart_parts
                  ORDER BY generation",
             _ =>
                 "SELECT key, content_type, generation, len, etag, content_encoding, last_modified, checksum, NULL FROM objects ORDER BY generation",
@@ -544,6 +572,8 @@ fn visit_catalog_generations(
                 len: len as u64,
                 etag,
                 checksum: catalog_checksum(row, 7)?,
+                composite_crc32: version >= MULTIPART_CHECKSUM_SCHEMA_VERSION
+                    && multipart_layout.is_some(),
                 multipart_layout,
             })?;
             count += 1;
@@ -591,7 +621,13 @@ fn verify_generation(object: &CatalogGeneration<'_>, input: &mut File) -> Result
     if generation.len() != object.len {
         return Err(invalid_data("generation length differs from catalog"));
     }
-    let crc = object.checksum.map(|checksum| match checksum {
+    let (composite_crc32, full_crc) = match object.checksum {
+        Some(ObjectChecksum::Crc32(bytes)) if object.composite_crc32 => {
+            (Some(u32::from_be_bytes(bytes)), None)
+        }
+        checksum => (None, checksum),
+    };
+    let crc = full_crc.map(|checksum| match checksum {
         ObjectChecksum::Crc32(bytes) => (
             Digest::new(CrcAlgorithm::Crc32IsoHdlc),
             u64::from(u32::from_be_bytes(bytes)),
@@ -604,18 +640,16 @@ fn verify_generation(object: &CatalogGeneration<'_>, input: &mut File) -> Result
     let mut digest = GenerationDigest {
         etag: md5::Context::new(),
         crc,
-        multipart: object.multipart_layout.map(MultipartDigest::new),
+        multipart: object
+            .multipart_layout
+            .map(|layout| MultipartDigest::new(layout, composite_crc32)),
     };
     generation.copy_range(0..object.len, &mut digest)?;
     if digest.etag.finalize().0 != object.etag {
         return Err(invalid_data("generation ETag differs from catalog"));
     }
-    if let Some(multipart) = digest.multipart
-        && !multipart.matches_layout()
-    {
-        return Err(invalid_data(
-            "generation multipart ETag differs from catalog",
-        ));
+    if let Some(multipart) = digest.multipart {
+        multipart.verify()?;
     }
     if digest
         .crc
@@ -655,10 +689,17 @@ struct MultipartDigest<'a> {
     remaining: Option<usize>,
     part: md5::Context,
     composite: md5::Context,
+    crc32: Option<MultipartCrc32>,
+}
+
+struct MultipartCrc32 {
+    part: Digest,
+    composite: Digest,
+    expected: u32,
 }
 
 impl<'a> MultipartDigest<'a> {
-    fn new(layout: &'a [u8]) -> Self {
+    fn new(layout: &'a [u8], crc32: Option<u32>) -> Self {
         // The catalog scan validates the size, each part length and the sum.
         let (expected, lengths) = layout
             .split_first_chunk()
@@ -669,6 +710,11 @@ impl<'a> MultipartDigest<'a> {
             remaining: None,
             part: md5::Context::new(),
             composite: md5::Context::new(),
+            crc32: crc32.map(|expected| MultipartCrc32 {
+                part: Digest::new(CrcAlgorithm::Crc32IsoHdlc),
+                composite: Digest::new(CrcAlgorithm::Crc32IsoHdlc),
+                expected,
+            }),
         };
         digest.advance();
         digest
@@ -685,6 +731,9 @@ impl<'a> MultipartDigest<'a> {
         while let Some(remaining) = self.remaining {
             if remaining > data.len() {
                 self.part.consume(data);
+                if let Some(crc32) = &mut self.crc32 {
+                    crc32.part.update(data);
+                }
                 self.remaining = Some(remaining - data.len());
                 break;
             }
@@ -692,15 +741,31 @@ impl<'a> MultipartDigest<'a> {
             self.part.consume(part);
             self.composite
                 .consume(std::mem::take(&mut self.part).finalize().0);
+            if let Some(crc32) = &mut self.crc32 {
+                crc32.part.update(part);
+                let part = (crc32.part.finalize_reset() as u32).to_be_bytes();
+                crc32.composite.update(&part);
+            }
             self.advance();
             data = rest;
         }
     }
 
-    fn matches_layout(mut self) -> bool {
+    fn verify(mut self) -> Result<(), Error> {
         // The copy of a zero-length generation never invokes Write::write.
         self.update(&[]);
-        self.remaining.is_none() && self.composite.finalize().0 == *self.expected
+        if self.remaining.is_some() || self.composite.finalize().0 != *self.expected {
+            return Err(invalid_data(
+                "generation multipart ETag differs from catalog",
+            ));
+        }
+        if self
+            .crc32
+            .is_some_and(|crc32| crc32.composite.finalize() != u64::from(crc32.expected))
+        {
+            return Err(invalid_data("generation CRC differs from catalog"));
+        }
+        Ok(())
     }
 }
 

@@ -3,17 +3,18 @@ use std::io::{self, Cursor, Read};
 use std::sync::TryLockError;
 use std::time::SystemTime;
 
+use crc_fast::{CrcAlgorithm, Digest};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use strata_generation::Generation;
 use tempfile::TempPath;
 
 use super::{
-    MAX_PART_BYTES, MAX_PARTS, MAX_UPLOAD_BYTES, MIN_PART_BYTES, invalid_catalog, parse_id,
-    require_upload,
+    MAX_PART_BYTES, MAX_PARTS, MAX_UPLOAD_BYTES, MIN_PART_BYTES, MultipartAlgorithm,
+    catalog_algorithm, invalid_catalog, parse_id, require_upload,
 };
 use crate::{
-    Error, GenerationId, ObjectMeta, StagedGeneration, Store, catalog_content_encoding,
-    object_etag, sync_dir, unix_seconds,
+    Error, GenerationId, ObjectChecksum, ObjectMeta, StagedGeneration, Store, catalog_checksum,
+    catalog_content_encoding, object_etag, sync_dir, unix_seconds,
 };
 
 /// One selected part in a completion request, with its raw plaintext MD5.
@@ -28,6 +29,7 @@ struct PartGeneration {
     id: GenerationId,
     len: u32,
     etag: [u8; 16],
+    checksum: Option<ObjectChecksum>,
 }
 
 impl Store {
@@ -43,6 +45,23 @@ impl Store {
         initiator: Option<&str>,
         parts: &[CompletedPart],
     ) -> Result<ObjectMeta, Error> {
+        self.complete_multipart_upload_with_checksums(bucket, key, id, initiator, parts, &[])
+            .map(|(meta, _)| meta)
+    }
+
+    /// Publishes an assembled object and returns its checksum. A checksummed
+    /// session requires contiguous part numbers starting at 1 and one
+    /// matching checksum per selected part, in the same order as `parts`.
+    /// For an unchecksummed session, `checksums` must be empty.
+    pub fn complete_multipart_upload_with_checksums(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+        initiator: Option<&str>,
+        parts: &[CompletedPart],
+        checksums: &[ObjectChecksum],
+    ) -> Result<(ObjectMeta, Option<ObjectChecksum>), Error> {
         let upload_id = parse_id(id).ok_or(Error::NoSuchUpload)?;
         if parts.is_empty() || parts.len() > usize::from(MAX_PARTS) {
             return Err(Error::InvalidPart);
@@ -64,11 +83,11 @@ impl Store {
             TryLockError::Poisoned(_) => io::Error::other("completion mutex is poisoned").into(),
         })?;
 
-        let (content_type, content_encoding, selected) = {
+        let (content_type, content_encoding, algorithm, selected) = {
             let catalog = self.catalog()?;
-            let (content_type, content_encoding) = catalog
+            let (content_type, content_encoding, algorithm) = catalog
                 .query_row(
-                    "SELECT content_type, content_encoding FROM multipart_uploads
+                    "SELECT content_type, content_encoding, checksum_algorithm FROM multipart_uploads
                      WHERE upload_id = ?1 AND bucket = ?2 AND key = ?3
                      AND (?4 IS NULL OR initiator = ?4)",
                     params![upload_id, bucket.as_bytes(), key.as_bytes(), initiator],
@@ -76,13 +95,32 @@ impl Store {
                         Ok((
                             row.get::<_, Option<String>>(0)?,
                             catalog_content_encoding(row, 1)?.map(str::to_owned),
+                            catalog_algorithm(row, 2)?,
                         ))
                     },
                 )
                 .optional()?
                 .ok_or(Error::NoSuchUpload)?;
+            if algorithm.is_some()
+                && parts
+                    .iter()
+                    .enumerate()
+                    .any(|(index, part)| usize::from(part.number) != index + 1)
+            {
+                return Err(Error::InvalidPartOrder);
+            }
+            let checksum_count = if algorithm.is_some() { parts.len() } else { 0 };
+            if checksums.len() != checksum_count {
+                return Err(Error::InvalidPart);
+            }
             let selected = selected_generations(&catalog, upload_id, parts)?;
-            (content_type, content_encoding, selected)
+            if selected.iter().enumerate().any(|(index, part)| {
+                let expected = checksums.get(index).copied();
+                part.checksum != expected || expected.map(super::checksum_algorithm) != algorithm
+            }) {
+                return Err(Error::InvalidPart);
+            }
+            (content_type, content_encoding, algorithm, selected)
         };
         let mut composite = md5::Context::new();
         let mut layout = Vec::with_capacity(16 + selected.len() * 4);
@@ -111,16 +149,26 @@ impl Store {
         }
         layout[..16].copy_from_slice(&composite.finalize().0);
 
+        let mut reader = PartReader {
+            store: self,
+            parts: &selected,
+            decoded: Cursor::new(Vec::with_capacity(largest_part)),
+            object_crc: algorithm.map(|algorithm| Digest::new(crc_algorithm(algorithm))),
+            invalid_checksum: false,
+        };
+        let staged = self.stage_generation(&mut reader);
+        if reader.invalid_checksum {
+            return Err(Error::InvalidPart);
+        }
         let StagedGeneration {
             file,
             id,
             len,
             etag,
-        } = self.stage_generation(PartReader {
-            store: self,
-            parts: &selected,
-            decoded: Cursor::new(Vec::with_capacity(largest_part)),
-        })?;
+        } = staged?;
+        let checksum = algorithm
+            .zip(reader.object_crc)
+            .map(|(algorithm, digest)| object_checksum(algorithm, digest.finalize()));
         let client_etag = object_etag(etag.0, Some(&layout), len)?;
         storage_boundary!("complete.file_sync");
         file.as_file().sync_all()?;
@@ -131,8 +179,9 @@ impl Store {
 
         let mut catalog = self.catalog()?;
         let transaction = catalog.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_upload(&transaction, bucket, key, upload_id, initiator)?;
-        if selected_generations(&transaction, upload_id, parts)? != selected {
+        if require_upload(&transaction, bucket, key, upload_id, initiator)? != algorithm
+            || selected_generations(&transaction, upload_id, parts)? != selected
+        {
             return Err(Error::InvalidPart);
         }
         let seconds = unix_seconds(SystemTime::now())?;
@@ -140,14 +189,14 @@ impl Store {
             "INSERT INTO objects
                  (bucket, key, generation, len, etag, content_type, content_encoding,
                   last_modified, checksum, multipart_layout)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(bucket, key) DO UPDATE SET generation = excluded.generation,
                  len = excluded.len, etag = excluded.etag, content_type = excluded.content_type,
                  content_encoding = excluded.content_encoding, last_modified = excluded.last_modified,
-                 checksum = NULL, multipart_layout = excluded.multipart_layout",
+                 checksum = excluded.checksum, multipart_layout = excluded.multipart_layout",
             params![
                 bucket.as_bytes(), key.as_bytes(), id, len, etag.0, content_type,
-                content_encoding, seconds, layout,
+                content_encoding, seconds, checksum.as_ref().map(ObjectChecksum::as_bytes), layout,
             ],
         )?;
         transaction.execute(
@@ -160,11 +209,14 @@ impl Store {
         transaction.commit()?;
         drop(catalog);
         storage_boundary!("complete.after_commit");
-        Ok(ObjectMeta {
-            len,
-            etag: client_etag,
-            content_type,
-        })
+        Ok((
+            ObjectMeta {
+                len,
+                etag: client_etag,
+                content_type,
+            },
+            checksum,
+        ))
     }
 }
 
@@ -174,7 +226,7 @@ fn selected_generations(
     parts: &[CompletedPart],
 ) -> Result<Vec<PartGeneration>, Error> {
     let mut statement = catalog.prepare(
-        "SELECT generation, len, etag FROM multipart_parts
+        "SELECT generation, len, etag, checksum FROM multipart_parts
          WHERE upload_id = ?1 AND part_number = ?2",
     )?;
     parts
@@ -186,6 +238,7 @@ fn selected_generations(
                         id: row.get(0)?,
                         len: row.get(1)?,
                         etag: row.get(2)?,
+                        checksum: catalog_checksum(row, 3)?,
                     })
                 })
                 .optional()?
@@ -198,12 +251,28 @@ fn selected_generations(
         .collect()
 }
 
+fn crc_algorithm(algorithm: MultipartAlgorithm) -> CrcAlgorithm {
+    match algorithm {
+        MultipartAlgorithm::Crc32 => CrcAlgorithm::Crc32IsoHdlc,
+        MultipartAlgorithm::Crc64Nvme => CrcAlgorithm::Crc64Nvme,
+    }
+}
+
+fn object_checksum(algorithm: MultipartAlgorithm, crc: u64) -> ObjectChecksum {
+    match algorithm {
+        MultipartAlgorithm::Crc32 => ObjectChecksum::Crc32((crc as u32).to_be_bytes()),
+        MultipartAlgorithm::Crc64Nvme => ObjectChecksum::Crc64Nvme(crc.to_be_bytes()),
+    }
+}
+
 /// Reuses a single plaintext buffer. Each part is verified before passing its
 /// bytes to the encoder, including a zero-length final part.
 struct PartReader<'a> {
     store: &'a Store,
     parts: &'a [PartGeneration],
     decoded: Cursor<Vec<u8>>,
+    object_crc: Option<Digest>,
+    invalid_checksum: bool,
 }
 
 impl Read for PartReader<'_> {
@@ -227,11 +296,29 @@ impl Read for PartReader<'_> {
             let decoded = self.decoded.get_mut();
             decoded.clear();
             generation.copy_range(0..len, &mut *decoded)?;
-            if md5::compute(decoded).0 != part.etag {
+            if md5::compute(decoded.as_slice()).0 != part.etag {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "multipart part MD5 differs from catalog",
                 ));
+            }
+            if let Some(expected) = part.checksum {
+                let algorithm = super::checksum_algorithm(expected);
+                let mut digest = Digest::new(crc_algorithm(algorithm));
+                digest.update(decoded);
+                if object_checksum(algorithm, digest.finalize()) != expected {
+                    self.invalid_checksum = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "multipart part CRC differs from catalog",
+                    ));
+                }
+                if let Some(object_crc) = self.object_crc.as_mut() {
+                    match expected {
+                        ObjectChecksum::Crc32(bytes) => object_crc.update(&bytes),
+                        ObjectChecksum::Crc64Nvme(_) => object_crc.update(decoded),
+                    }
+                }
             }
             self.decoded.set_position(0);
             self.parts = remaining;
@@ -243,6 +330,126 @@ impl Read for PartReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishes_both_multipart_checksum_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store.create_bucket("bucket").unwrap();
+        let first = vec![b'a'; MIN_PART_BYTES];
+        let payloads = [first.as_slice(), b""];
+        for (key, algorithm) in [
+            ("composite", MultipartAlgorithm::Crc32),
+            ("full", MultipartAlgorithm::Crc64Nvme),
+        ] {
+            let id = store
+                .create_multipart_upload_with_checksum(
+                    "bucket",
+                    key,
+                    "writer",
+                    None,
+                    None,
+                    Some(algorithm),
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .list_parts_with_checksum("bucket", key, &id, None)
+                    .unwrap(),
+                (Some(algorithm), vec![]),
+            );
+            let mut selected = Vec::new();
+            let mut checksums = Vec::new();
+            let mut expected = Digest::new(crc_algorithm(algorithm));
+            for (number, payload) in (1..).zip(payloads) {
+                let mut digest = Digest::new(crc_algorithm(algorithm));
+                digest.update(payload);
+                let checksum = object_checksum(algorithm, digest.finalize());
+                let part = store
+                    .upload_part_with_checksum(
+                        "bucket",
+                        key,
+                        &id,
+                        None,
+                        number,
+                        payload,
+                        Some(checksum),
+                    )
+                    .unwrap();
+                selected.push(CompletedPart {
+                    number,
+                    etag: part.etag,
+                });
+                checksums.push(checksum);
+                match algorithm {
+                    MultipartAlgorithm::Crc32 => expected.update(checksum.as_bytes()),
+                    MultipartAlgorithm::Crc64Nvme => expected.update(payload),
+                }
+            }
+            let complete = |parts, checksums| {
+                store.complete_multipart_upload_with_checksums(
+                    "bucket", key, &id, None, parts, checksums,
+                )
+            };
+            assert!(matches!(
+                complete(&selected[1..], &checksums[1..]),
+                Err(Error::InvalidPartOrder),
+            ));
+            assert!(matches!(complete(&selected, &[]), Err(Error::InvalidPart)));
+            let expected = Some(object_checksum(algorithm, expected.finalize()));
+            assert_eq!(complete(&selected, &checksums).unwrap().1, expected);
+            assert_eq!(store.get("bucket", key).unwrap().checksum(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_and_incorrect_part_checksums() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store.create_bucket("bucket").unwrap();
+        let id = store
+            .create_multipart_upload_with_checksum(
+                "bucket",
+                "key",
+                "writer",
+                None,
+                None,
+                Some(MultipartAlgorithm::Crc32),
+            )
+            .unwrap();
+        let upload = |checksum| {
+            store.upload_part_with_checksum("bucket", "key", &id, None, 1, b"123456789", checksum)
+        };
+        assert!(matches!(upload(None), Err(Error::InvalidPart)));
+        assert!(matches!(
+            upload(Some(ObjectChecksum::Crc64Nvme([0; 8]))),
+            Err(Error::InvalidPart)
+        ));
+        let wrong = ObjectChecksum::Crc32([0; 4]);
+        let correct = ObjectChecksum::Crc32(0xcbf4_3926_u32.to_be_bytes());
+        let part = upload(Some(wrong)).unwrap();
+        let parts = [CompletedPart {
+            number: 1,
+            etag: part.etag,
+        }];
+        let complete = |checksum| {
+            store.complete_multipart_upload_with_checksums(
+                "bucket",
+                "key",
+                &id,
+                None,
+                &parts,
+                &[checksum],
+            )
+        };
+        assert!(matches!(complete(correct), Err(Error::InvalidPart)));
+        assert!(matches!(complete(wrong), Err(Error::InvalidPart)));
+        upload(Some(correct)).unwrap();
+        assert_eq!(
+            complete(correct).unwrap().1,
+            Some(ObjectChecksum::Crc32(0xee4c_6550_u32.to_be_bytes())),
+        );
+    }
 
     #[test]
     fn publishes_selected_parts_and_preserves_etag_across_reopen() {

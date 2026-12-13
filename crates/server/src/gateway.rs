@@ -19,16 +19,16 @@ use s3s::access::{S3Access, S3AccessContext};
 use s3s::auth::{Credentials, SimpleAuth};
 use s3s::checksum::ChecksumHasher;
 use s3s::config::{S3Config, StaticConfigProvider};
-use s3s::crypto::{Checksum, Crc32, Crc64Nvme, Md5};
+use s3s::crypto::{Checksum as _, Crc32, Crc64Nvme, Md5};
 use s3s::dto::{
-    AbortMultipartUploadInput, AbortMultipartUploadOutput, Bucket, ChecksumMode, ChecksumType,
-    CommonPrefix, CreateBucketInput, CreateBucketOutput, CreateMultipartUploadInput,
-    CreateMultipartUploadOutput, DeleteBucketInput, DeleteBucketOutput, DeleteObjectInput,
-    DeleteObjectOutput, ETag, ETagCondition, EncodingType, GetObjectInput, GetObjectOutput,
-    HeadBucketInput, HeadBucketOutput, HeadObjectInput, HeadObjectOutput, ListBucketsInput,
-    ListBucketsOutput, ListMultipartUploadsInput, ListMultipartUploadsOutput, ListObjectsV2Input,
-    ListObjectsV2Output, ListPartsInput, ListPartsOutput, MultipartUpload, Object,
-    ObjectStorageClass, Owner, Part, PutObjectInput, PutObjectOutput, Range, StreamingBlob,
+    AbortMultipartUploadInput, AbortMultipartUploadOutput, Bucket, Checksum, ChecksumAlgorithm,
+    ChecksumMode, ChecksumType, CommonPrefix, CreateBucketInput, CreateBucketOutput,
+    CreateMultipartUploadInput, CreateMultipartUploadOutput, DeleteBucketInput, DeleteBucketOutput,
+    DeleteObjectInput, DeleteObjectOutput, ETag, ETagCondition, EncodingType, GetObjectInput,
+    GetObjectOutput, HeadBucketInput, HeadBucketOutput, HeadObjectInput, HeadObjectOutput,
+    ListBucketsInput, ListBucketsOutput, ListMultipartUploadsInput, ListMultipartUploadsOutput,
+    ListObjectsV2Input, ListObjectsV2Output, ListPartsInput, ListPartsOutput, MultipartUpload,
+    Object, ObjectStorageClass, Owner, Part, PutObjectInput, PutObjectOutput, Range, StreamingBlob,
     UploadPartInput, UploadPartOutput,
 };
 use s3s::header::{
@@ -41,15 +41,15 @@ use s3s::stream::aws_chunked_stream::AwsChunkedStreamError;
 use s3s::stream::upload_stream::UploadStreamError;
 use s3s::{
     Body, BodySizeLimitExceeded, HttpResponse, S3, S3Error, S3ErrorCode, S3Request, S3Response,
-    S3Result, StdError, s3_error,
+    S3Result, StdError, TrailingHeaders, s3_error,
 };
 use strata_store::listing::{
     BucketPage, ListEntry, ListObjects, MAX_BUCKET_BYTES, MAX_BUCKETS_PER_LIST,
     MAX_BUCKETS_PER_PAGE, MAX_KEY_BYTES, MAX_OBJECTS_PER_PAGE,
 };
 use strata_store::{
-    Error as StoreError, MAX_MULTIPART_UPLOADS, MAX_PART_BYTES, MAX_PARTS, ObjectChecksum,
-    ObjectReader, PutCondition, Store, validate_content_encoding,
+    Error as StoreError, MAX_MULTIPART_UPLOADS, MAX_PART_BYTES, MAX_PARTS, MultipartAlgorithm,
+    ObjectChecksum, ObjectReader, PutCondition, Store, validate_content_encoding,
 };
 
 use crate::ConnectionSlot;
@@ -107,7 +107,8 @@ impl S3Access for LocalProfile {
         if grant.is_some_and(|grant| !grant.permits(operation, cx.s3_path())) {
             return Err(S3ErrorCode::AccessDenied.into());
         }
-        if trailer.is_some() && operation != "PutObject" {
+        let payload_upload = matches!(operation, "PutObject" | "UploadPart");
+        if trailer.is_some() && !payload_upload {
             return Err(S3ErrorCode::NotImplemented.into());
         }
         let operation_headers: &[&str] = match operation {
@@ -124,8 +125,18 @@ impl S3Access for LocalProfile {
             "GetObject" | "HeadObject" => {
                 &["range", "if-match", "if-none-match", "x-amz-checksum-mode"]
             }
-            "CreateMultipartUpload" => &["content-type", "content-encoding"],
-            "UploadPart" => &["content-md5"],
+            "CreateMultipartUpload" => &[
+                "content-type",
+                "content-encoding",
+                "x-amz-checksum-algorithm",
+                "x-amz-checksum-type",
+            ],
+            "UploadPart" => &[
+                "content-md5",
+                "x-amz-checksum-crc32",
+                "x-amz-checksum-crc64nvme",
+                "x-amz-sdk-checksum-algorithm",
+            ],
             "CreateBucket"
             | "HeadBucket"
             | "DeleteBucket"
@@ -158,25 +169,37 @@ impl S3Access for LocalProfile {
         let headers = cx.headers();
         check_headers(headers, operation_headers, trailer.is_some())?;
 
+        if payload_upload && trailer.is_none() {
+            let crc32 = headers
+                .get(&X_AMZ_CHECKSUM_CRC32)
+                .map(HeaderValue::as_bytes);
+            let crc64 = headers
+                .get(&X_AMZ_CHECKSUM_CRC64NVME)
+                .map(HeaderValue::as_bytes);
+            let algorithm = headers
+                .get(&X_AMZ_SDK_CHECKSUM_ALGORITHM)
+                .map(HeaderValue::as_bytes);
+            match (crc32, crc64, algorithm) {
+                (None, None, None) => {}
+                (Some(value), None, None | Some(b"CRC32")) => {
+                    decode_crc::<4>(value)?;
+                }
+                (None, Some(value), None | Some(b"CRC64NVME")) => {
+                    decode_crc::<8>(value)?;
+                }
+                _ => {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "Specify exactly one supported CRC matching the SDK checksum algorithm"
+                    ));
+                }
+            }
+        }
         if operation == "PutObject" {
-            if trailer.is_none() {
-                let crc32 = headers.get(&X_AMZ_CHECKSUM_CRC32);
-                let crc64 = headers.get(&X_AMZ_CHECKSUM_CRC64NVME);
-                let algorithm = headers.get(&X_AMZ_SDK_CHECKSUM_ALGORITHM);
-                match (crc32, crc64, algorithm.map(HeaderValue::as_bytes)) {
-                    (None, None, None) => {}
-                    (Some(value), None, None | Some(b"CRC32")) => check_crc_header(value, 4)?,
-                    (None, Some(value), None | Some(b"CRC64NVME")) => check_crc_header(value, 8)?,
-                    _ => {
-                        return Err(s3_error!(
-                            InvalidRequest,
-                            "Specify exactly one supported CRC matching the SDK checksum algorithm"
-                        ));
-                    }
-                }
-                if let Some(value) = headers.get(CONTENT_ENCODING) {
-                    validate_content_encoding(value.as_bytes()).map_err(store_error)?;
-                }
+            if trailer.is_none()
+                && let Some(value) = headers.get(CONTENT_ENCODING)
+            {
+                validate_content_encoding(value.as_bytes()).map_err(store_error)?;
             }
             let if_match = headers.get(IF_MATCH).map(|value| value.as_bytes());
             let if_none_match = headers.get(IF_NONE_MATCH).map(|value| value.as_bytes());
@@ -191,7 +214,7 @@ impl S3Access for LocalProfile {
                     ));
                 }
             }
-        } else if operation != "UploadPart" {
+        } else if !payload_upload {
             if operation == "CreateMultipartUpload"
                 && let Some(value) = headers.get(CONTENT_ENCODING)
             {
@@ -305,7 +328,10 @@ fn check_headers(
             || (trailer
                 && matches!(
                     name.as_str(),
-                    "transfer-encoding" | "x-amz-trailer" | "x-amz-decoded-content-length"
+                    "content-encoding"
+                        | "transfer-encoding"
+                        | "x-amz-trailer"
+                        | "x-amz-decoded-content-length"
                 ));
         if !supported {
             return Err(s3_error!(
@@ -521,6 +547,28 @@ impl S3 for Gateway {
         let (store, slot) = self.storage(&request)?;
         let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
         let input = request.input;
+        let algorithm = match input
+            .checksum_algorithm
+            .as_ref()
+            .map(ChecksumAlgorithm::as_str)
+        {
+            None => None,
+            Some(ChecksumAlgorithm::CRC32) => Some(MultipartAlgorithm::Crc32),
+            Some(ChecksumAlgorithm::CRC64NVME) => Some(MultipartAlgorithm::Crc64Nvme),
+            Some(_) => {
+                return Err(s3_error!(
+                    NotImplemented,
+                    "Unsupported multipart checksum algorithm"
+                ));
+            }
+        };
+        let (checksum_algorithm, checksum_type) = multipart_checksum_profile(algorithm);
+        if input.checksum_type.is_some() && input.checksum_type != checksum_type {
+            return Err(s3_error!(
+                InvalidRequest,
+                "Checksum type does not match the multipart checksum algorithm"
+            ));
+        }
         if !is_xml_text(&input.key) {
             return Err(s3_error!(
                 InvalidArgument,
@@ -529,12 +577,13 @@ impl S3 for Gateway {
         }
         blocking(slot, move || {
             let upload_id = store
-                .create_multipart_upload(
+                .create_multipart_upload_with_checksum(
                     &input.bucket,
                     &input.key,
                     &credentials.access_key,
                     input.content_type.as_deref(),
                     input.content_encoding.as_deref(),
+                    algorithm,
                 )
                 .map_err(|error| match &error {
                     StoreError::Io(source) if source.kind() == std::io::ErrorKind::InvalidInput => {
@@ -545,6 +594,8 @@ impl S3 for Gateway {
             let escape_cr = input.key.contains('\r');
             let mut response = S3Response::new(CreateMultipartUploadOutput {
                 bucket: Some(input.bucket),
+                checksum_algorithm,
+                checksum_type,
                 key: Some(input.key),
                 upload_id: Some(upload_id),
                 ..Default::default()
@@ -602,7 +653,11 @@ impl S3 for Gateway {
                         ));
                     }
                     escape_cr |= upload.key.contains('\r');
+                    let (checksum_algorithm, checksum_type) =
+                        multipart_checksum_profile(upload.algorithm);
                     Ok(MultipartUpload {
+                        checksum_algorithm,
+                        checksum_type,
                         initiated: Some(upload.initiated.into()),
                         key: Some(upload.key),
                         storage_class: Some(s3s::dto::StorageClass::from_static(
@@ -635,30 +690,42 @@ impl S3 for Gateway {
         let (store, slot) = self.storage(&request)?;
         let credentials = request.credentials.ok_or(S3ErrorCode::AccessDenied)?;
         let scoped = self.keys.grant(&credentials.access_key)?.is_some();
+        let trailer = request.extensions.get::<TrailerUpload>().copied();
         let input = request.input;
         let number = u16::try_from(input.part_number).map_err(|_| S3ErrorCode::InvalidArgument)?;
-        let size = input
-            .content_length
-            .ok_or(S3ErrorCode::MissingContentLength)?;
-        let size = usize::try_from(size).map_err(|_| S3ErrorCode::InvalidRequest)?;
+        let size = upload_length(input.content_length, trailer)?;
         if size > MAX_PART_BYTES {
             return Err(S3ErrorCode::EntityTooLarge.into());
         }
         let stream = input.body.ok_or(S3ErrorCode::IncompleteBody)?;
-        let body = read_upload(stream, size, &mut ChecksumHasher::default()).await?;
+        let (body, checksum) = read_checked_upload(
+            stream,
+            size,
+            UploadDigests {
+                crc32: input.checksum_crc32.as_deref(),
+                crc64nvme: input.checksum_crc64nvme.as_deref(),
+                md5: input.content_md5.as_deref(),
+                trailer,
+                trailing_headers: request.trailing_headers,
+            },
+        )
+        .await?;
         blocking(slot, move || {
-            check_content_md5(input.content_md5.as_deref(), &body)?;
             let part = store
-                .upload_part(
+                .upload_part_with_checksum(
                     &input.bucket,
                     &input.key,
                     &input.upload_id,
                     scoped.then_some(credentials.access_key.as_str()),
                     number,
                     &body,
+                    checksum,
                 )
                 .map_err(store_error)?;
+            let crc = encode_checksum(part.checksum);
             Ok(S3Response::new(UploadPartOutput {
+                checksum_crc32: crc.checksum_crc32,
+                checksum_crc64nvme: crc.checksum_crc64nvme,
                 e_tag: Some(part_etag(part.etag)),
                 ..Default::default()
             }))
@@ -681,17 +748,22 @@ impl S3 for Gateway {
             ));
         }
         blocking(slot, move || {
-            let parts = store
-                .list_parts(
+            let (algorithm, parts) = store
+                .list_parts_with_checksum(
                     &input.bucket,
                     &input.key,
                     &input.upload_id,
                     scoped.then_some(credentials.access_key.as_str()),
                 )
-                .map_err(store_error)?
+                .map_err(store_error)?;
+            let (checksum_algorithm, checksum_type) = multipart_checksum_profile(algorithm);
+            let parts = parts
                 .into_iter()
                 .map(|part| {
+                    let crc = encode_checksum(part.checksum);
                     Ok(Part {
+                        checksum_crc32: crc.checksum_crc32,
+                        checksum_crc64nvme: crc.checksum_crc64nvme,
                         e_tag: Some(part_etag(part.etag)),
                         last_modified: Some(part.last_modified.into()),
                         part_number: Some(i32::from(part.number)),
@@ -705,6 +777,8 @@ impl S3 for Gateway {
             let escape_cr = input.key.contains('\r');
             let mut response = S3Response::new(ListPartsOutput {
                 bucket: Some(input.bucket),
+                checksum_algorithm,
+                checksum_type,
                 key: Some(input.key),
                 upload_id: Some(input.upload_id),
                 is_truncated: Some(false),
@@ -727,15 +801,7 @@ impl S3 for Gateway {
         let (store, slot) = self.storage(&request)?;
         let trailer = request.extensions.get::<TrailerUpload>().copied();
         let input = request.input;
-        let size = match trailer {
-            Some(upload) => upload.size,
-            None => {
-                let size = input
-                    .content_length
-                    .ok_or(S3ErrorCode::MissingContentLength)?;
-                usize::try_from(size).map_err(|_| S3ErrorCode::InvalidRequest)?
-            }
-        };
+        let size = upload_length(input.content_length, trailer)?;
         let upload = blocking(slot.clone(), move || {
             let condition = match (&input.if_match, &input.if_none_match) {
                 (None, None) => None,
@@ -751,56 +817,20 @@ impl S3 for Gateway {
         })
         .await?;
         let stream = input.body.ok_or(S3ErrorCode::IncompleteBody)?;
-        let mut hasher = ChecksumHasher {
-            crc32: (input.checksum_crc32.is_some()
-                || trailer.is_some_and(|upload| matches!(upload.algorithm, Algorithm::Crc32)))
-            .then(Crc32::new),
-            crc64nvme: (input.checksum_crc64nvme.is_some()
-                || trailer.is_some_and(|upload| matches!(upload.algorithm, Algorithm::Crc64Nvme)))
-            .then(Crc64Nvme::new),
-            ..Default::default()
-        };
-        let body = read_upload(stream, size, &mut hasher).await?;
-        let checksum = hasher
-            .crc32
-            .map(|crc| ObjectChecksum::Crc32(crc.finalize()))
-            .or_else(|| {
-                hasher
-                    .crc64nvme
-                    .map(|crc| ObjectChecksum::Crc64Nvme(crc.finalize()))
-            });
-        let crc = encode_object_checksum(checksum);
-        let crc_matches = match trailer {
-            Some(upload) => {
-                let headers = request
-                    .trailing_headers
-                    .and_then(|handle| handle.take())
-                    .ok_or(S3ErrorCode::InvalidRequest)?;
-                let digest = headers
-                    .get(upload.algorithm.header())
-                    .filter(|_| headers.len() == 1)
-                    .ok_or(S3ErrorCode::InvalidRequest)?;
-                check_crc_header(digest, upload.algorithm.digest_bytes())?;
-                let calculated = match upload.algorithm {
-                    Algorithm::Crc32 => crc.checksum_crc32.as_deref(),
-                    Algorithm::Crc64Nvme => crc.checksum_crc64nvme.as_deref(),
-                };
-                calculated.is_some_and(|calculated| calculated.as_bytes() == digest.as_bytes())
-            }
-            None => {
-                crc.checksum_crc32 == input.checksum_crc32
-                    && crc.checksum_crc64nvme == input.checksum_crc64nvme
-            }
-        };
+        let (body, checksum) = read_checked_upload(
+            stream,
+            size,
+            UploadDigests {
+                crc32: input.checksum_crc32.as_deref(),
+                crc64nvme: input.checksum_crc64nvme.as_deref(),
+                md5: input.content_md5.as_deref(),
+                trailer,
+                trailing_headers: request.trailing_headers,
+            },
+        )
+        .await?;
 
         blocking(slot, move || {
-            check_content_md5(input.content_md5.as_deref(), &body)?;
-            if !crc_matches {
-                return Err(s3_error!(
-                    BadDigest,
-                    "The CRC digest does not match the body"
-                ));
-            }
             let meta = upload
                 .finish_with_checksum(
                     body.as_slice(),
@@ -812,6 +842,7 @@ impl S3 for Gateway {
                     checksum,
                 )
                 .map_err(store_error)?;
+            let crc = encode_checksum(checksum);
             Ok(S3Response::new(PutObjectOutput {
                 e_tag: Some(ETag::Strong(meta.etag)),
                 checksum_crc32: crc.checksum_crc32,
@@ -845,6 +876,7 @@ impl S3 for Gateway {
         let content_length = Some((range.end - range.start) as i64);
         let crc = read_object_checksum(
             reader.checksum(),
+            &reader.meta.etag,
             input.checksum_mode.as_ref(),
             content_range.is_some(),
         );
@@ -890,6 +922,7 @@ impl S3 for Gateway {
         let range = resolve_range(input.range.as_ref(), meta.len)?;
         let crc = read_object_checksum(
             checksum,
+            &meta.etag,
             input.checksum_mode.as_ref(),
             input.range.is_some(),
         );
@@ -923,17 +956,45 @@ impl S3 for Gateway {
 
 fn read_object_checksum(
     checksum: Option<ObjectChecksum>,
+    etag: &str,
     mode: Option<&ChecksumMode>,
     ranged: bool,
 ) -> s3s::dto::Checksum {
     if !ranged && mode.is_some_and(|mode| mode.as_str() == ChecksumMode::ENABLED) {
-        return encode_object_checksum(checksum);
+        return encode_object_checksum(checksum, etag);
     }
     s3s::dto::Checksum::default()
 }
 
-fn encode_object_checksum(checksum: Option<ObjectChecksum>) -> s3s::dto::Checksum {
-    let mut encoded = s3s::dto::Checksum::default();
+fn encode_object_checksum(checksum: Option<ObjectChecksum>, etag: &str) -> Checksum {
+    let mut encoded = encode_checksum(checksum);
+    if let Some(crc32) = &mut encoded.checksum_crc32
+        && let Some((_, count)) = etag.rsplit_once('-')
+    {
+        write!(crc32, "-{count}").expect("writing to a String cannot fail");
+        encoded.checksum_type = Some(ChecksumType::from_static(ChecksumType::COMPOSITE));
+    } else if checksum.is_some() {
+        encoded.checksum_type = Some(ChecksumType::from_static(ChecksumType::FULL_OBJECT));
+    }
+    encoded
+}
+
+fn decode_crc<const N: usize>(bytes: &[u8]) -> S3Result<[u8; N]> {
+    if bytes.len() == N.div_ceil(3) * 4
+        && let Ok(decoded) = STANDARD.decode_to_vec(bytes)
+        && let Ok(digest) = <[u8; N]>::try_from(decoded)
+        && STANDARD.encode_to_string(digest).as_bytes() == bytes
+    {
+        return Ok(digest);
+    }
+    Err(s3_error!(
+        BadDigest,
+        "Expected a canonical base64 CRC digest"
+    ))
+}
+
+fn encode_checksum(checksum: Option<ObjectChecksum>) -> Checksum {
+    let mut encoded = Checksum::default();
     match checksum {
         Some(ObjectChecksum::Crc32(bytes)) => {
             encoded.checksum_crc32 = Some(STANDARD.encode_to_string(bytes));
@@ -941,10 +1002,25 @@ fn encode_object_checksum(checksum: Option<ObjectChecksum>) -> s3s::dto::Checksu
         Some(ObjectChecksum::Crc64Nvme(bytes)) => {
             encoded.checksum_crc64nvme = Some(STANDARD.encode_to_string(bytes));
         }
-        None => return encoded,
+        None => {}
     }
-    encoded.checksum_type = Some(ChecksumType::from_static(ChecksumType::FULL_OBJECT));
     encoded
+}
+
+fn multipart_checksum_profile(
+    algorithm: Option<MultipartAlgorithm>,
+) -> (Option<ChecksumAlgorithm>, Option<ChecksumType>) {
+    let (algorithm, kind) = match algorithm {
+        Some(MultipartAlgorithm::Crc32) => (ChecksumAlgorithm::CRC32, ChecksumType::COMPOSITE),
+        Some(MultipartAlgorithm::Crc64Nvme) => {
+            (ChecksumAlgorithm::CRC64NVME, ChecksumType::FULL_OBJECT)
+        }
+        None => return (None, None),
+    };
+    (
+        Some(ChecksumAlgorithm::from_static(algorithm)),
+        Some(ChecksumType::from_static(kind)),
+    )
 }
 
 fn list_buckets_output(
@@ -1365,23 +1441,6 @@ fn store_error(error: StoreError) -> S3Error {
     S3Error::with_source(code, Box::new(error))
 }
 
-fn check_content_md5(expected: Option<&str>, body: &[u8]) -> S3Result<()> {
-    if let Some(expected) = expected {
-        let mut checksum = ChecksumHasher {
-            md5: Some(Md5::new()),
-            ..Default::default()
-        };
-        checksum.update(body);
-        if checksum.finalize().checksum_md5.as_deref() != Some(expected) {
-            return Err(s3_error!(
-                BadDigest,
-                "The Content-MD5 digest does not match the body"
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn part_etag(digest: [u8; 16]) -> ETag {
     let mut tag = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -1390,31 +1449,46 @@ fn part_etag(digest: [u8; 16]) -> ETag {
     ETag::Strong(tag)
 }
 
-fn check_crc_header(value: &HeaderValue, width: usize) -> S3Result<()> {
-    let bytes = value.as_bytes();
-    if bytes.len() == width.div_ceil(3) * 4
-        && let Ok(decoded) = STANDARD.decode_to_vec(bytes)
-        && decoded.len() == width
-        && STANDARD.encode_to_string(&decoded).as_bytes() == bytes
-    {
-        return Ok(());
+fn upload_length(content_length: Option<i64>, trailer: Option<TrailerUpload>) -> S3Result<usize> {
+    if let Some(upload) = trailer {
+        return Ok(upload.size);
     }
-    Err(s3_error!(
-        BadDigest,
-        "Expected a canonical base64 CRC digest"
-    ))
+    let size = content_length.ok_or(S3ErrorCode::MissingContentLength)?;
+    usize::try_from(size).map_err(|_| S3ErrorCode::InvalidRequest.into())
 }
 
-async fn read_upload(
+struct UploadDigests<'a> {
+    crc32: Option<&'a str>,
+    crc64nvme: Option<&'a str>,
+    md5: Option<&'a str>,
+    trailer: Option<TrailerUpload>,
+    trailing_headers: Option<TrailingHeaders>,
+}
+
+async fn read_checked_upload(
     mut stream: StreamingBlob,
     size: usize,
-    hasher: &mut ChecksumHasher,
-) -> S3Result<Vec<u8>> {
+    expected: UploadDigests<'_>,
+) -> S3Result<(Vec<u8>, Option<ObjectChecksum>)> {
     if size > MAX_REQUEST_BYTES {
         return Err(S3ErrorCode::EntityTooLarge.into());
     }
+    let mut hasher = ChecksumHasher {
+        crc32: (expected.crc32.is_some()
+            || expected
+                .trailer
+                .is_some_and(|upload| matches!(upload.algorithm, Algorithm::Crc32)))
+        .then(Crc32::new),
+        crc64nvme: (expected.crc64nvme.is_some()
+            || expected
+                .trailer
+                .is_some_and(|upload| matches!(upload.algorithm, Algorithm::Crc64Nvme)))
+        .then(Crc64Nvme::new),
+        md5: expected.md5.map(|_| Md5::new()),
+        ..Default::default()
+    };
     let mut body = Vec::with_capacity(size);
-    // Poll through EOF, including for a zero-byte PUT, to finish the s3s SHA-256 check.
+    // Poll through EOF to finish the s3s SHA-256 check and obtain the AWS trailer.
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(upload_error)?;
         if chunk.len() > size - body.len() {
@@ -1426,7 +1500,52 @@ async fn read_upload(
     if body.len() != size {
         return Err(S3ErrorCode::IncompleteBody.into());
     }
-    Ok(body)
+    let checksum = hasher
+        .crc32
+        .take()
+        .map(|crc| ObjectChecksum::Crc32(crc.finalize()))
+        .or_else(|| {
+            hasher
+                .crc64nvme
+                .take()
+                .map(|crc| ObjectChecksum::Crc64Nvme(crc.finalize()))
+        });
+    let declared_checksum = match expected.trailer {
+        Some(upload) => {
+            let headers = expected
+                .trailing_headers
+                .and_then(|handle| handle.take())
+                .ok_or(S3ErrorCode::InvalidRequest)?;
+            let digest = headers
+                .get(upload.algorithm.header())
+                .filter(|_| headers.len() == 1)
+                .ok_or(S3ErrorCode::InvalidRequest)?
+                .as_bytes();
+            Some(match upload.algorithm {
+                Algorithm::Crc32 => ObjectChecksum::Crc32(decode_crc(digest)?),
+                Algorithm::Crc64Nvme => ObjectChecksum::Crc64Nvme(decode_crc(digest)?),
+            })
+        }
+        None => match (expected.crc32, expected.crc64nvme) {
+            (Some(digest), None) => Some(ObjectChecksum::Crc32(decode_crc(digest.as_bytes())?)),
+            (None, Some(digest)) => Some(ObjectChecksum::Crc64Nvme(decode_crc(digest.as_bytes())?)),
+            (None, None) => None,
+            (Some(_), Some(_)) => return Err(S3ErrorCode::InvalidRequest.into()),
+        },
+    };
+    if hasher.finalize().checksum_md5.as_deref() != expected.md5 {
+        return Err(s3_error!(
+            BadDigest,
+            "The Content-MD5 digest does not match the body"
+        ));
+    }
+    if checksum != declared_checksum {
+        return Err(s3_error!(
+            BadDigest,
+            "The CRC digest does not match the body"
+        ));
+    }
+    Ok((body, checksum))
 }
 
 fn upload_error(error: StdError) -> S3Error {

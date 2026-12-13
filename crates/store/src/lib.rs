@@ -7,17 +7,20 @@
 //! `generations/` directory. Do not remove or replace the lock file while
 //! accessing the store. Only one open store may hold the exclusive OS lock.
 //!
-//! Catalog versions 1 through 7 have SQLite application ID `0x53545241` and
+//! Catalog versions 1 through 8 have SQLite application ID `0x53545241` and
 //! matching user versions. `schema.sql` defines v1. V2 adds optional HTTP
 //! Content-Encoding metadata to each object. V3 adds `last_modified`, a
 //! non-null signed integer of whole seconds since the Unix epoch (UTC years
 //! 1601 through 9999). V4 adds a nullable `checksum` BLOB containing a
-//! verified whole-object CRC in big-endian byte order (4 bytes for CRC32 or
+//! verified CRC in big-endian byte order (4 bytes for CRC32 or
 //! 8 bytes for CRC64NVME). V5 adds the `multipart_uploads` table for durable
 //! sessions. V6 adds `multipart_parts` with one sealed generation per
 //! committed part. V7 adds the nullable `multipart_layout` BLOB for completed
 //! objects, with a raw composite MD5 followed by little-endian u32 lengths
-//! for the selected parts. Bucket names and object keys are exact
+//! for the selected parts. V8 adds a nullable session checksum algorithm and
+//! nullable part CRCs. Completed objects store composite CRC32 over the
+//! concatenated big-endian part CRCs or full CRC64NVME over the plaintext.
+//! Bucket names and object keys are exact
 //! UTF-8 bytes stored as BLOBs. Each object row refers to a 16-byte
 //! generation ID. The lowercase hex ID followed by `.gen` is the basename of
 //! a [strata-generation] file. The ETag column stores the raw 16-byte MD5 of
@@ -81,8 +84,8 @@ mod space;
 pub use conditional::{CreateUpload, PutCondition};
 use conditional::{DeleteWatches, PublicationCondition};
 pub use multipart::{
-    CompletedPart, MAX_MULTIPART_UPLOADS, MAX_PART_BYTES, MAX_PARTS, MultipartPart,
-    MultipartUploadInfo,
+    CompletedPart, MAX_MULTIPART_UPLOADS, MAX_PART_BYTES, MAX_PARTS, MultipartAlgorithm,
+    MultipartPart, MultipartUploadInfo,
 };
 
 const APPLICATION_ID: i32 = 0x5354_5241;
@@ -93,7 +96,8 @@ const CHECKSUM_SCHEMA_VERSION: i32 = 4;
 const MULTIPART_SCHEMA_VERSION: i32 = 5;
 const PARTS_SCHEMA_VERSION: i32 = 6;
 const COMPLETE_SCHEMA_VERSION: i32 = 7;
-const SCHEMA_VERSION: i32 = COMPLETE_SCHEMA_VERSION;
+const MULTIPART_CHECKSUM_SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = MULTIPART_CHECKSUM_SCHEMA_VERSION;
 const ADD_CONTENT_ENCODING: &str = "ALTER TABLE objects ADD COLUMN content_encoding TEXT";
 // SQLite requires a default when adding a NOT NULL column to an existing table.
 // The migration fills every row and all PUTs set this column explicitly.
@@ -276,7 +280,8 @@ pub struct ObjectMeta {
     pub content_type: Option<String>,
 }
 
-/// A verified full-object CRC supplied by the caller, in big-endian byte order.
+/// A CRC in big-endian byte order. For completed multipart objects, CRC32
+/// covers the concatenated part CRCs and CRC64NVME covers the plaintext.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObjectChecksum {
     Crc32([u8; 4]),
@@ -320,7 +325,8 @@ impl ObjectReader {
         self.content_encoding.as_deref()
     }
 
-    /// Returns the full-object CRC recorded with this generation, if present.
+    /// Returns the CRC recorded with this generation, if present. A
+    /// multipart object's CRC32 is composite.
     pub fn checksum(&self) -> Option<ObjectChecksum> {
         self.checksum
     }
@@ -974,6 +980,9 @@ fn open_catalog(root: &Path, generations: &Path) -> Result<Connection, Error> {
             if version >= PARTS_SCHEMA_VERSION {
                 multipart::check_catalog_parts(&catalog)?;
             }
+            if version >= MULTIPART_CHECKSUM_SCHEMA_VERSION {
+                multipart::check_catalog_checksums(&catalog)?;
+            }
             false
         }
         (0, 0) => {
@@ -1051,6 +1060,9 @@ fn upgrade_catalog(
     }
     if version < COMPLETE_SCHEMA_VERSION {
         transaction.execute(ADD_MULTIPART_LAYOUT, [])?;
+    }
+    if version < MULTIPART_CHECKSUM_SCHEMA_VERSION {
+        transaction.execute_batch(multipart::CHECKSUM_SCHEMA)?;
     }
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())

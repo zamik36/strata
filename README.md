@@ -29,9 +29,14 @@ aws --endpoint-url $endpoint s3api get-object --bucket demo-bucket --key readme 
 
 ### Загрузка файла частями
 
-Для объектов до 1 ГиБ используйте boto3 с профилем `when_required`. Пример проверен с boto3 и botocore 1.36.0, s3transfer 0.11.3. Файл `archive.bin` размером от 16 МиБ клиент делит на части по 8 МиБ. Сервер опубликует объект после проверки и сборки частей.
+Для объектов до 1 ГиБ поддерживается multipart с настройками checksum по умолчанию. Пример проверен с boto3 и botocore 1.36.0, s3transfer 0.11.3. Файл `archive.bin` размером от 16 МиБ клиент делит на части по 8 МиБ. Сервер опубликует объект после проверки и сборки частей.
 
-В AWS CLI 2.23.0 для multipart используйте отдельные команды `s3api` с обеими настройками checksum в режиме `when_required`. Команда `aws s3 cp` даже в этом режиме запрашивает CRC64NVME при создании multipart-загрузки и получает `501 NotImplemented`. [Результаты проверки клиентов](docs/MULTIPART.md#профили-клиентов)
+AWS CLI 2.23.0 передаёт части с CRC64NVME, boto3 classic использует CRC32. Для файла размером 21 МиБ проверены оба клиента по HTTP и HTTPS. [Результаты проверки](docs/MULTIPART.md#профили-клиентов)
+
+```powershell
+aws --endpoint-url $endpoint s3 cp ./archive.bin s3://demo-bucket/archive
+aws --endpoint-url $endpoint s3api head-object --bucket demo-bucket --key archive --checksum-mode ENABLED
+```
 
 ```python
 import boto3
@@ -40,9 +45,7 @@ from botocore.config import Config
 
 s3 = boto3.client(
     "s3", endpoint_url="http://127.0.0.1:3900", region_name="us-east-1",
-    config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
-                  request_checksum_calculation="when_required",
-                  response_checksum_validation="when_required"),
+    config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
 )
 transfer = TransferConfig(multipart_threshold=16 * 1024**2, multipart_chunksize=8 * 1024**2,
                           max_concurrency=2, preferred_transfer_client="classic")
@@ -55,8 +58,6 @@ print(s3.head_object(Bucket="demo-bucket", Key="archive")["ETag"])
 Чтобы найти потерянный ID, запросите список активных сессий бакета. Ключ приложения с `read-write` видит свои загрузки, администратор — все загрузки в бакете. В том же терминале PowerShell можно создать и отменить сессию:
 
 ```powershell
-$env:AWS_REQUEST_CHECKSUM_CALCULATION = 'when_required'
-$env:AWS_RESPONSE_CHECKSUM_VALIDATION = 'when_required'
 $id = aws --endpoint-url $endpoint s3api create-multipart-upload --bucket demo-bucket --key archive --query UploadId --output text
 aws --endpoint-url $endpoint s3api list-multipart-uploads --bucket demo-bucket
 aws --endpoint-url $endpoint s3api abort-multipart-upload --bucket demo-bucket --key archive --upload-id $id
@@ -124,9 +125,9 @@ cargo run --locked --release -p strata-store --bin strata-admin -- export ./stra
 cargo run --locked --release -p strata-store --bin strata-admin -- restore ./strata-snapshot ./strata-restored
 ```
 
-**Обновление с v1–v6.** Остановите старый сервер и выполните обе команды выше утилитой новой версии. Экспорт создаст снимок v7. Для v1/v2 он возьмёт даты из файлов поколений. Если дата выходит за пределы 1601–9999 годов UTC, экспорт завершится ошибкой. Начиная с v3 сохраняются даты из каталога, с v4 — записанные CRC, с v5 — активные сессии, с v6 — их части. У объектов из v1–v3 поле CRC остаётся пустым до новой записи с контрольной суммой.
+**Обновление с v1–v7.** Остановите старый сервер и выполните обе команды выше утилитой новой версии. Экспорт создаст снимок v8. Для v1/v2 он возьмёт даты из файлов поколений. Если дата выходит за пределы 1601–9999 годов UTC, экспорт завершится ошибкой. Начиная с v3 сохраняются даты из каталога, с v4 — записанные CRC, с v5 — активные сессии, с v6 — их части, с v7 — составные ETag завершённых загрузок. Прежние multipart-сессии продолжаются без CRC. У объектов из v1–v3 поле CRC остаётся пустым до новой записи с контрольной суммой.
 
-Запустите новый сервер с восстановленной копией. Старый сервер сможет открыть исходный каталог. Запуск нового сервера прямо на исходном каталоге обновит его на месте. После переключения новые записи доступны только в v7. При обновлении старого каталога SQLite проверяет строки каталога под блокировкой записи. Длительность зависит от числа объектов.
+Запустите новый сервер с восстановленной копией. Старый сервер сможет открыть исходный каталог. Запуск нового сервера прямо на исходном каталоге обновит его на месте. После переключения новые записи доступны только в v8. Старые бинарники не откроют такой каталог. Возврат на исходную копию потеряет все изменения после переключения. При обновлении старого каталога SQLite проверяет строки каталога под блокировкой записи. Длительность зависит от числа объектов.
 
 Для очистки остановленного хранилища команда `strata-admin gc ./strata-data` проверяет каталог и выводит число и размер кандидатов. Параметр `--apply` удаляет проверенные недостижимые поколения.
 

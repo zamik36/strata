@@ -35,6 +35,13 @@ BUCKET = "multipart-probe"
 MIB = 1024 * 1024
 PART_SIZES = {1: 8 * MIB, 2: 8 * MIB, 3: 5 * MIB}
 SIZE = sum(PART_SIZES.values())
+# 8 MiB of 'a', 8 MiB of 'b', 5 MiB of 'c'. CRC32 covers the three
+# big-endian part CRCs. CRC64NVME covers all 21 MiB in plaintext order.
+EXPECTED = {
+    "CRC32": {"ChecksumCRC32": "Zbwu7g==-3", "ChecksumType": "COMPOSITE"},
+    "CRC64NVME": {"ChecksumCRC64NVME": "0hUBdtDSDpM=", "ChecksumType": "FULL_OBJECT"},
+    None: {},
+}
 EXTRA_FIELDS = {
     "x-amz-checksum-algorithm": {"CRC32", "CRC32C", "CRC64NVME", "SHA1", "SHA256"},
     "x-amz-checksum-type": {"FULL_OBJECT", "COMPOSITE"},
@@ -153,24 +160,32 @@ def sdk_upload(sdk, key, payload):
     ], exit_code
 
 
-def check_profile(name, mode, requests, exit_code):
+def check_profile(name, scheme, mode, requests, exit_code):
     create = requests[0]
     headers = create["prepared_headers"]
     if create["operation"] != "CreateMultipartUpload" or headers["x-amz-checksum-type"] is not None:
         raise RuntimeError("Unexpected multipart initiation")
-    algorithm = headers["x-amz-checksum-algorithm"]
-    if name == "boto3" and mode == "when_required":
-        parts = {r["part"]: r["prepared_headers"]["content_length"]
-                 for r in requests if r["operation"] == "UploadPart"}
-        if (algorithm is not None or exit_code != 0 or len(requests) != 5
-                or parts != PART_SIZES or requests[-1]["operation"] != "CompleteMultipartUpload"
-                or any(r["status"] != 200 for r in requests)):
-            raise RuntimeError("Expected a complete three-part boto3 upload")
-    else:
-        expected = "CRC32" if name == "boto3" else "CRC64NVME"
-        if (algorithm != expected or exit_code == 0 or len(requests) != 1
-                or create["status"] != 501 or create["error"] != "NotImplemented"):
-            raise RuntimeError(f"Expected CreateMultipartUpload to reject {expected} with 501 NotImplemented")
+    algorithm = "CRC64NVME" if name == "aws-cli" else ("CRC32" if mode == "default" else None)
+    if headers["x-amz-checksum-algorithm"] != algorithm:
+        raise RuntimeError("Unexpected checksum algorithm on CreateMultipartUpload")
+    if (exit_code != 0 or len(requests) != 5 or requests[-1]["operation"] != "CompleteMultipartUpload"
+            or any(r["status"] != 200 for r in requests)):
+        raise RuntimeError("Expected a successful three-part upload")
+    parts = {}
+    for request in requests[1:-1]:
+        h = request["prepared_headers"]
+        if request["operation"] != "UploadPart":
+            raise RuntimeError("Unexpected multipart operation")
+        trailer = scheme == "https" and algorithm is not None
+        crc = f"x-amz-checksum-{algorithm.lower()}" if algorithm else None
+        if (h["declared_trailer"] != (crc if trailer else None)
+                or h["checksum_headers"] != ([crc] if crc and not trailer else [])
+                or h["content_encoding"] != ("aws-chunked" if trailer else None)):
+            raise RuntimeError("Unexpected checksum transport on UploadPart")
+        parts[request["part"]] = h["decoded_content_length" if trailer else "content_length"]
+    if parts != PART_SIZES:
+        raise RuntimeError("Unexpected part sizes")
+    return algorithm
 
 
 def report(sdk, name, scheme, mode, key, payload_digest, result):
@@ -179,8 +194,9 @@ def report(sdk, name, scheme, mode, key, payload_digest, result):
     uploads = sdk.list_multipart_uploads(Bucket=BUCKET)
     matched = sum(upload["Key"] == key for upload in uploads.get("Uploads", []))
     digest_matches = None
+    response = None
     if exit_code == 0:
-        response = sdk.get_object(**obj)
+        response = sdk.get_object(**obj, ChecksumMode="ENABLED")
         with closing(response["Body"]) as body:
             digest = hashlib.sha256()
             for chunk in body.iter_chunks(chunk_size=1024 * 1024):
@@ -191,11 +207,15 @@ def report(sdk, name, scheme, mode, key, payload_digest, result):
         "requests": requests, "list_uploads_status": uploads["ResponseMetadata"]["HTTPStatusCode"],
         "pending_uploads": matched, "download_matches": digest_matches,
     }), flush=True)
-    if digest_matches is False:
-        raise RuntimeError("Successful multipart upload returned different bytes")
     if uploads["ResponseMetadata"]["HTTPStatusCode"] != 200 or uploads.get("IsTruncated") is not False or matched:
         raise RuntimeError("Could not confirm absence of pending multipart uploads")
-    check_profile(name, mode, requests, exit_code)
+    algorithm = check_profile(name, scheme, mode, requests, exit_code)
+    if not digest_matches or response is None:
+        raise RuntimeError("Successful multipart upload returned different bytes")
+    for metadata in (response, sdk.head_object(**obj, ChecksumMode="ENABLED")):
+        actual = {k: v for k, v in metadata.items() if k.startswith("Checksum")}
+        if actual != EXPECTED[algorithm]:
+            raise RuntimeError("Multipart GET/HEAD returned inconsistent checksums")
 
 
 def probe(binary, aws, openssl, directory):
@@ -210,10 +230,11 @@ def probe(binary, aws, openssl, directory):
     payload = directory / "payload"
     digest = hashlib.sha256()
     with payload.open("wb") as stream:
-        for _ in range(SIZE // MIB):
-            chunk = secrets.token_bytes(MIB)
-            stream.write(chunk)
-            digest.update(chunk)
+        for marker, size in zip((b"a", b"b", b"c"), PART_SIZES.values(), strict=True):
+            chunk = marker * MIB
+            for _ in range(size // MIB):
+                stream.write(chunk)
+                digest.update(chunk)
     payload_digest = digest.digest()
     config = directory / "config"
     config.write_text("[default]\ns3 =\n    addressing_style = path\n", encoding="ascii")

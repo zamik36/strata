@@ -9,13 +9,13 @@ use s3s::dto::CompleteMultipartUploadOutput;
 use s3s::path::parse_path_style;
 use s3s::route::S3Route;
 use s3s::xml::{Serialize as _, Serializer};
-use strata_store::CompletedPart;
+use strata_store::{CompletedPart, ObjectChecksum};
 
 use super::{
     Body, CONTENT_LENGTH, CONTENT_TYPE, ETag, EscapeXmlCarriageReturns, Gateway, HeaderValue,
     MAX_PARTS, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, X_AMZ_CONTENT_SHA256,
-    blocking, check_headers, check_multipart_query, is_payload_sha256, is_xml_text, operation_slot,
-    percent_decode_str, s3_error, store_error, upload_error,
+    blocking, check_headers, check_multipart_query, decode_crc, is_payload_sha256, is_xml_text,
+    operation_slot, percent_decode_str, s3_error, store_error, upload_error,
 };
 
 pub(crate) const MAX_COMPLETE_BYTES: usize = 64 * 1024;
@@ -96,26 +96,31 @@ impl S3Route for CompleteRoute {
         if xml.len() != size {
             return Err(S3ErrorCode::IncompleteBody.into());
         }
-        let parts = parse_completion(&xml)?;
+        let (parts, checksums) = parse_completion(&xml)?;
         let bucket = bucket.to_owned();
         let key = key.to_owned();
         let store = self.0.store.clone();
         blocking(slot, move || {
             // Complete the commit before serializing the final HTTP response.
-            let meta = store
-                .complete_multipart_upload(
+            let (meta, checksum) = store
+                .complete_multipart_upload_with_checksums(
                     &bucket,
                     &key,
                     &upload_id,
                     scoped.then_some(credentials.access_key.as_str()),
                     &parts,
+                    &checksums,
                 )
                 .map_err(store_error)?;
             let escape_cr = key.contains('\r');
+            let crc = super::encode_object_checksum(checksum, &meta.etag);
             let output = CompleteMultipartUploadOutput {
                 bucket: Some(bucket),
                 key: Some(key),
                 e_tag: Some(ETag::Strong(meta.etag)),
+                checksum_crc32: crc.checksum_crc32,
+                checksum_crc64nvme: crc.checksum_crc64nvme,
+                checksum_type: crc.checksum_type,
                 ..Default::default()
             };
             let mut xml = Vec::new();
@@ -157,7 +162,7 @@ pub(crate) fn completion_body_length(headers: &HeaderMap) -> S3Result<usize> {
     Ok(length)
 }
 
-fn parse_completion(xml: &[u8]) -> S3Result<Vec<CompletedPart>> {
+fn parse_completion(xml: &[u8]) -> S3Result<(Vec<CompletedPart>, Vec<ObjectChecksum>)> {
     let mut reader = Reader::from_reader(xml);
     let mut event = reader.read_event().map_err(|_| malformed_xml())?;
     if let Event::Decl(decl) = event {
@@ -201,6 +206,7 @@ fn parse_completion(xml: &[u8]) -> S3Result<Vec<CompletedPart>> {
     }
 
     let mut parts = Vec::new();
+    let mut checksums = Vec::new();
     loop {
         match next_element(&mut reader)? {
             Event::Start(part)
@@ -209,7 +215,11 @@ fn parse_completion(xml: &[u8]) -> S3Result<Vec<CompletedPart>> {
                 if parts.len() == usize::from(MAX_PARTS) {
                     return Err(malformed_xml());
                 }
-                parts.push(parse_part(&mut reader)?);
+                let (part, checksum) = parse_part(&mut reader)?;
+                parts.push(part);
+                if let Some(checksum) = checksum {
+                    checksums.push(checksum);
+                }
             }
             Event::End(end) if end.name() == QName(ROOT) && !parts.is_empty() => break,
             _ => return Err(malformed_xml()),
@@ -218,17 +228,29 @@ fn parse_completion(xml: &[u8]) -> S3Result<Vec<CompletedPart>> {
     if !matches!(next_element(&mut reader)?, Event::Eof) {
         return Err(malformed_xml());
     }
-    Ok(parts)
+    if !checksums.is_empty() && checksums.len() != parts.len() {
+        return Err(S3ErrorCode::InvalidPart.into());
+    }
+    Ok((parts, checksums))
 }
 
-fn parse_part(reader: &mut Reader<&[u8]>) -> S3Result<CompletedPart> {
+fn parse_part(reader: &mut Reader<&[u8]>) -> S3Result<(CompletedPart, Option<ObjectChecksum>)> {
     let mut number = None;
     let mut etag = None;
+    let mut checksum = None;
     loop {
         match next_element(reader)? {
             Event::Start(field) if field.attributes().next().is_none() => {
                 let name = field.name();
                 match name.as_ref() {
+                    "ChecksumCRC32" | "ChecksumCRC64NVME" if checksum.is_none() => {
+                        let value = reader.read_text(name).map_err(|_| malformed_xml())?;
+                        checksum = Some(if name == QName("ChecksumCRC32") {
+                            ObjectChecksum::Crc32(decode_crc(value.as_bytes())?)
+                        } else {
+                            ObjectChecksum::Crc64Nvme(decode_crc(value.as_bytes())?)
+                        });
+                    }
                     "PartNumber" if number.is_none() => {
                         let value = reader.read_text(name).map_err(|_| malformed_xml())?;
                         number = Some(
@@ -264,10 +286,13 @@ fn parse_part(reader: &mut Reader<&[u8]>) -> S3Result<CompletedPart> {
                 }
             }
             Event::End(end) if end.name() == QName("Part") => {
-                return Ok(CompletedPart {
-                    number: number.ok_or_else(malformed_xml)?,
-                    etag: etag.ok_or_else(malformed_xml)?,
-                });
+                return Ok((
+                    CompletedPart {
+                        number: number.ok_or_else(malformed_xml)?,
+                        etag: etag.ok_or_else(malformed_xml)?,
+                    },
+                    checksum,
+                ));
             }
             _ => return Err(malformed_xml()),
         }

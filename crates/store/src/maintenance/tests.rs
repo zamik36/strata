@@ -226,6 +226,7 @@ fn v5_snapshot_and_store_preserve_an_active_upload_when_upgraded() {
         catalog
             .execute_batch(
                 "ALTER TABLE objects DROP COLUMN multipart_layout;
+                 ALTER TABLE multipart_uploads DROP COLUMN checksum_algorithm;
                  DROP TABLE multipart_parts; PRAGMA user_version = 5",
             )
             .unwrap();
@@ -244,13 +245,13 @@ fn v5_snapshot_and_store_preserve_an_active_upload_when_upgraded() {
     assert_eq!(gc(&source, true).unwrap(), GcReport::default());
     let upgraded = dir.path().join("upgraded");
     export(&source, &upgraded).unwrap();
-    for (name, snapshot) in [("restored-v5", &snapshot), ("restored-v7", &upgraded)] {
+    for (name, snapshot) in [("restored-v5", &snapshot), ("restored-v8", &upgraded)] {
         let restored = dir.path().join(name);
         restore(snapshot, &restored).unwrap();
         let catalog = Connection::open(restored.join(CATALOG_FILE)).unwrap();
         assert_eq!(
             check_catalog_version(&catalog).unwrap(),
-            COMPLETE_SCHEMA_VERSION
+            MULTIPART_CHECKSUM_SCHEMA_VERSION
         );
         drop(catalog);
         let store = Store::open(&restored).unwrap();
@@ -293,7 +294,10 @@ fn v6_snapshot_preserves_live_parts_and_gc_collects_replaced_and_aborted_parts()
         let catalog = Connection::open(root.join(CATALOG_FILE)).unwrap();
         catalog
             .execute_batch(
-                "ALTER TABLE objects DROP COLUMN multipart_layout; PRAGMA user_version = 6",
+                "ALTER TABLE objects DROP COLUMN multipart_layout;
+                 ALTER TABLE multipart_uploads DROP COLUMN checksum_algorithm;
+                 ALTER TABLE multipart_parts DROP COLUMN checksum;
+                 PRAGMA user_version = 6",
             )
             .unwrap();
         catalog.close().unwrap();
@@ -320,7 +324,7 @@ fn v6_snapshot_preserves_live_parts_and_gc_collects_replaced_and_aborted_parts()
     );
     for (name, snapshot, magic) in [
         ("restored-v6", &snapshot, PARTS_MAGIC),
-        ("restored-v7", &upgraded, MAGIC),
+        ("restored-v8", &upgraded, MAGIC),
     ] {
         let mut manifest = BufReader::new(open_file(&snapshot.join(MANIFEST)).unwrap());
         assert_eq!(read_array(&mut manifest).unwrap(), magic);
@@ -434,6 +438,282 @@ fn check_legacy_replacement(complete: bool) {
     }
     assert!(orphan.exists());
     assert!(!dest.exists());
+}
+
+fn v7_snapshot(root: &Path) -> (PathBuf, String) {
+    let source = root.join("source");
+    let expected_etag = {
+        let store = Store::open(&source).unwrap();
+        store.create_bucket("bucket").unwrap();
+        let id = store
+            .create_multipart_upload("bucket", "key", "owner", None, None)
+            .unwrap();
+        let part = store
+            .upload_part("bucket", "key", &id, None, 1, b"data")
+            .unwrap();
+        let parts = [CompletedPart {
+            number: part.number,
+            etag: part.etag,
+        }];
+        store
+            .complete_multipart_upload("bucket", "key", &id, None, &parts)
+            .unwrap()
+            .etag
+    };
+    let snapshot = root.join("v7");
+    export(&source, &snapshot).unwrap();
+    let catalog_path = snapshot.join(CATALOG_FILE);
+    let catalog = Connection::open(&catalog_path).unwrap();
+    catalog
+        .execute_batch(
+            "ALTER TABLE multipart_uploads DROP COLUMN checksum_algorithm;
+         ALTER TABLE multipart_parts DROP COLUMN checksum;
+         PRAGMA user_version = 7",
+        )
+        .unwrap();
+    catalog.close().unwrap();
+    let manifest = snapshot.join(MANIFEST);
+    let mut bytes = fs::read(&manifest).unwrap();
+    bytes[..COMPLETE_MAGIC.len()].copy_from_slice(&COMPLETE_MAGIC);
+    fs::write(&manifest, bytes).unwrap();
+    update_manifest_digest(&snapshot, &catalog_path, CATALOG_DIGEST_OFFSET);
+    (snapshot, expected_etag)
+}
+
+#[test]
+fn v7_snapshot_with_completed_object_restores_as_v8() {
+    let dir = tempfile::tempdir().unwrap();
+    let (snapshot, expected_etag) = v7_snapshot(dir.path());
+    let restored = dir.path().join("restored");
+    restore(&snapshot, &restored).unwrap();
+    let catalog = Connection::open(restored.join(CATALOG_FILE)).unwrap();
+    assert_eq!(
+        check_catalog_version(&catalog).unwrap(),
+        MULTIPART_CHECKSUM_SCHEMA_VERSION
+    );
+    catalog.close().unwrap();
+    let store = Store::open(&restored).unwrap();
+    let reader = store.get("bucket", "key").unwrap();
+    assert_eq!(reader.meta.etag, expected_etag);
+    assert_eq!(reader.checksum(), None);
+}
+
+#[test]
+fn v7_multipart_crc_is_rejected_before_upgrade_or_cleanup() {
+    for width in [4, 8] {
+        let dir = tempfile::tempdir().unwrap();
+        let (snapshot, _) = v7_snapshot(dir.path());
+        let path = snapshot.join(CATALOG_FILE);
+        let db = Connection::open(&path).unwrap();
+        db.execute("UPDATE objects SET checksum = zeroblob(?1)", [width])
+            .unwrap();
+        db.close().unwrap();
+        update_manifest_digest(&snapshot, &path, CATALOG_DIGEST_OFFSET);
+        let destination = dir.path().join("destination");
+        assert!(matches!(
+            restore(&snapshot, &destination),
+            Err(Error::IncompatibleCatalog)
+        ));
+        assert!(!destination.exists());
+        fs::remove_file(snapshot.join(MANIFEST)).unwrap();
+        let candidate = snapshot.join(GENERATIONS_DIR).join(".put-abcdef");
+        fs::write(&candidate, b"orphan").unwrap();
+        assert!(matches!(
+            Store::open(&snapshot),
+            Err(Error::IncompatibleCatalog)
+        ));
+        assert!(matches!(
+            export(&snapshot, &destination),
+            Err(Error::IncompatibleCatalog)
+        ));
+        assert!(matches!(
+            gc(&snapshot, true),
+            Err(Error::IncompatibleCatalog)
+        ));
+        assert!(!destination.exists());
+        assert!(candidate.exists());
+        assert_eq!(
+            check_catalog_version(&Connection::open(path).unwrap()).unwrap(),
+            7
+        );
+    }
+}
+
+#[test]
+fn v8_preserves_and_validates_live_and_completed_multipart_checksums() {
+    for tail in [b"".as_slice(), b"final part"] {
+        check_v8_multipart_checksums(tail);
+    }
+}
+
+fn check_v8_multipart_checksums(tail: &[u8]) {
+    use crate::MultipartAlgorithm;
+
+    for (algorithm, crc_algorithm) in [
+        (MultipartAlgorithm::Crc32, CrcAlgorithm::Crc32IsoHdlc),
+        (MultipartAlgorithm::Crc64Nvme, CrcAlgorithm::Crc64Nvme),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let store = Store::open(&source).unwrap();
+        store.create_bucket("bucket").unwrap();
+        let id = store
+            .create_multipart_upload_with_checksum(
+                "bucket",
+                "key",
+                "owner",
+                None,
+                None,
+                Some(algorithm),
+            )
+            .unwrap();
+        let active = store
+            .create_multipart_upload_with_checksum(
+                "bucket",
+                "pending",
+                "owner",
+                None,
+                None,
+                Some(algorithm),
+            )
+            .unwrap();
+        let body = vec![b'x'; multipart::MIN_PART_BYTES + 3];
+        let body_crc = crc_fast::checksum(crc_algorithm, &body);
+        let checksum_for = |crc: u64| match algorithm {
+            MultipartAlgorithm::Crc32 => ObjectChecksum::Crc32((crc as u32).to_be_bytes()),
+            MultipartAlgorithm::Crc64Nvme => ObjectChecksum::Crc64Nvme(crc.to_be_bytes()),
+        };
+        let tail_crc = crc_fast::checksum(crc_algorithm, tail);
+        let part_checksums = [body_crc, tail_crc].map(checksum_for);
+        let parts = [body.as_slice(), tail]
+            .into_iter()
+            .zip(part_checksums)
+            .enumerate()
+            .map(|(index, (bytes, checksum))| {
+                let part = store
+                    .upload_part_with_checksum(
+                        "bucket",
+                        "key",
+                        &id,
+                        None,
+                        (index + 1) as u16,
+                        bytes,
+                        Some(checksum),
+                    )
+                    .unwrap();
+                CompletedPart {
+                    number: part.number,
+                    etag: part.etag,
+                }
+            })
+            .collect::<Vec<_>>();
+        let pending_bytes = b"active part";
+        let pending_checksum = checksum_for(crc_fast::checksum(crc_algorithm, pending_bytes));
+        store
+            .upload_part_with_checksum(
+                "bucket",
+                "pending",
+                &active,
+                None,
+                1,
+                pending_bytes,
+                Some(pending_checksum),
+            )
+            .unwrap();
+        let expected = match algorithm {
+            MultipartAlgorithm::Crc32 => {
+                let mut composite = [0; 8];
+                composite[..4].copy_from_slice(&(body_crc as u32).to_be_bytes());
+                composite[4..].copy_from_slice(&(tail_crc as u32).to_be_bytes());
+                let crc = crc_fast::checksum(crc_algorithm, &composite) as u32;
+                ObjectChecksum::Crc32(crc.to_be_bytes())
+            }
+            MultipartAlgorithm::Crc64Nvme => {
+                let full = [body.as_slice(), tail].concat();
+                checksum_for(crc_fast::checksum(crc_algorithm, &full))
+            }
+        };
+        let (_, actual) = store
+            .complete_multipart_upload_with_checksums(
+                "bucket",
+                "key",
+                &id,
+                None,
+                &parts,
+                &part_checksums,
+            )
+            .unwrap();
+        assert_eq!(actual, Some(expected));
+        drop(store);
+
+        let snapshot = dir.path().join("snapshot");
+        export(&source, &snapshot).unwrap();
+        let restored = dir.path().join("restored");
+        restore(&snapshot, &restored).unwrap();
+        let store = Store::open(&restored).unwrap();
+        assert_eq!(
+            store.get("bucket", "key").unwrap().checksum(),
+            Some(expected)
+        );
+        assert_eq!(
+            store
+                .list_parts("bucket", "pending", &active, None)
+                .unwrap()[0]
+                .checksum,
+            Some(pending_checksum)
+        );
+        drop(store);
+        assert_eq!(gc(&restored, true).unwrap(), GcReport::default());
+
+        // Change only a checksum byte and refresh the unkeyed catalog digest so
+        // restore reaches plaintext verification.
+        for (index, table) in ["multipart_parts", "objects"].into_iter().enumerate() {
+            for root in [&source, &snapshot] {
+                let path = root.join(CATALOG_FILE);
+                let catalog = Connection::open(&path).unwrap();
+                let original: Vec<u8> = catalog
+                    .query_row(&format!("SELECT checksum FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                let mut bad = original.clone();
+                bad[0] ^= 1;
+                let update = format!("UPDATE {table} SET checksum = ?1");
+                catalog.execute(&update, [bad]).unwrap();
+                catalog.close().unwrap();
+                let dest = dir.path().join(format!("damaged-{index}"));
+                if root == &source {
+                    for result in [gc(root, true).map(|_| ()), export(root, &dest)] {
+                        assert!(
+                            result
+                                .unwrap_err()
+                                .to_string()
+                                .contains("generation CRC differs")
+                        );
+                    }
+                    assert_eq!(
+                        fs::read_dir(source.join(GENERATIONS_DIR)).unwrap().count(),
+                        4
+                    );
+                } else {
+                    update_manifest_digest(root, &path, CATALOG_DIGEST_OFFSET);
+                    assert!(
+                        restore(root, &dest)
+                            .unwrap_err()
+                            .to_string()
+                            .contains("generation CRC differs")
+                    );
+                }
+                assert!(!dest.exists());
+                let catalog = Connection::open(&path).unwrap();
+                catalog.execute(&update, [original]).unwrap();
+                catalog.close().unwrap();
+                if root == &snapshot {
+                    update_manifest_digest(root, &path, CATALOG_DIGEST_OFFSET);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -994,7 +1274,7 @@ fn restore_checks_generation_index_and_later_frame_even_with_matching_hash() {
 fn catalog_validation_applies_to_export_and_restore() {
     for (sql, expected) in [
         (
-            "PRAGMA user_version = 8",
+            "PRAGMA user_version = 9",
             "unsupported store catalog format",
         ),
         (
@@ -1055,27 +1335,27 @@ fn catalog_validation_applies_to_export_and_restore() {
         ),
         (
             "INSERT INTO multipart_uploads
-             SELECT zeroblob(16), name, x'ff', 'owner', 1, NULL, NULL FROM buckets",
+             SELECT zeroblob(16), name, x'ff', 'owner', 1, NULL, NULL, NULL FROM buckets",
             "invalid UTF-8 in multipart catalog",
         ),
         (
             "INSERT INTO multipart_uploads
-             SELECT zeroblob(16), name, x'016b', 'owner', 1, NULL, NULL FROM buckets",
+             SELECT zeroblob(16), name, x'016b', 'owner', 1, NULL, NULL, NULL FROM buckets",
             "multipart key contains characters forbidden in XML 1.0",
         ),
         (
             "INSERT INTO multipart_uploads
-             SELECT zeroblob(16), name, x'6b', 'owner', 1, char(13), NULL FROM buckets",
+             SELECT zeroblob(16), name, x'6b', 'owner', 1, char(13), NULL, NULL FROM buckets",
             "invalid multipart Content-Type",
         ),
         (
             "INSERT INTO multipart_uploads
-             SELECT zeroblob(16), name, x'6b', 'owner', 1, NULL, 'AWS-chunked' FROM buckets",
+             SELECT zeroblob(16), name, x'6b', 'owner', 1, NULL, 'AWS-chunked', NULL FROM buckets",
             "Content-Encoding aws-chunked is unsupported",
         ),
         (
             "INSERT INTO multipart_uploads
-             SELECT zeroblob(16), name, x'6b', 'owner', 9223372036854775807, NULL, NULL FROM buckets",
+             SELECT zeroblob(16), name, x'6b', 'owner', 9223372036854775807, NULL, NULL, NULL FROM buckets",
             "invalid Last-Modified timestamp",
         ),
     ] {

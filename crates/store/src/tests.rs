@@ -909,7 +909,7 @@ fn multipart_commit_serializes_upload_size_and_accounts_for_replacement() {
             let len = MAX_PART_BYTES - usize::from(number == 64);
             catalog
                 .execute(
-                    "INSERT INTO multipart_parts VALUES (?1, ?2, ?3, ?4, zeroblob(16), 0)",
+                    "INSERT INTO multipart_parts VALUES (?1, ?2, ?3, ?4, zeroblob(16), 0, NULL)",
                     params![upload_id, number, u128::from(number).to_be_bytes(), len],
                 )
                 .unwrap();
@@ -960,6 +960,12 @@ fn v5_upgrade_preserves_existing_uploads_with_empty_parts() {
             .unwrap();
         catalog.execute("DROP TABLE multipart_parts", []).unwrap();
         catalog
+            .execute(
+                "ALTER TABLE multipart_uploads DROP COLUMN checksum_algorithm",
+                [],
+            )
+            .unwrap();
+        catalog
             .pragma_update(None, "user_version", MULTIPART_SCHEMA_VERSION)
             .unwrap();
     }
@@ -982,6 +988,43 @@ fn v5_upgrade_preserves_existing_uploads_with_empty_parts() {
 }
 
 #[test]
+fn v7_upgrade_preserves_live_parts_without_checksums() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_bucket("b").unwrap();
+    let id = store
+        .create_multipart_upload("b", "k", "owner", None, None)
+        .unwrap();
+    let original = store.upload_part("b", "k", &id, None, 2, b"old").unwrap();
+    store
+        .catalog()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE multipart_uploads DROP COLUMN checksum_algorithm;
+             ALTER TABLE multipart_parts DROP COLUMN checksum;
+             PRAGMA user_version = 7;",
+        )
+        .unwrap();
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        store.list_parts_with_checksum("b", "k", &id, None).unwrap(),
+        (None, vec![original]),
+    );
+    store
+        .catalog()
+        .unwrap()
+        .execute("UPDATE multipart_uploads SET checksum_algorithm = 32", [])
+        .unwrap();
+    drop(store);
+    assert!(matches!(
+        Store::open(dir.path()),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidData,
+    ));
+}
+
+#[test]
 fn multipart_listing_orders_by_key_then_time_then_id() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();
@@ -994,7 +1037,7 @@ fn multipart_listing_orders_by_key_then_time_then_id() {
             .catalog()
             .unwrap()
             .execute(
-                "INSERT INTO multipart_uploads VALUES (?1, x'61', ?2, 'owner', ?3, NULL, NULL)",
+                "INSERT INTO multipart_uploads VALUES (?1, x'61', ?2, 'owner', ?3, NULL, NULL, NULL)",
                 params![id, key.as_bytes(), time],
             )
             .unwrap();
@@ -1054,7 +1097,7 @@ fn malformed_multipart_catalog_blocks_open_and_gc() {
         (
             "WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id < 32)
           INSERT INTO multipart_uploads
-          SELECT randomblob(16), x'61', x'6b6579', 'other', 1, NULL, NULL FROM seq",
+          SELECT randomblob(16), x'61', x'6b6579', 'other', 1, NULL, NULL, NULL FROM seq",
             "DELETE FROM multipart_uploads WHERE initiator = 'other'",
         ),
     ] {
